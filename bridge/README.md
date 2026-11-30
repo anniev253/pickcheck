@@ -203,10 +203,35 @@ stored in `config.json` under `erp` on the bridge PC; nothing is typed on that P
 can check an order's ERP status or mark one by hand. Each attempt is recorded in the event log as
 `erp_marked` / `erp_failed`.
 
-How it authenticates: Supabase password sign-in to the ERP project, then the ERP's
-`crm-read-session` function issues a CRM-project token (the deliveries table lives in the CRM
-project); the update is a PostgREST PATCH with that token. Project URLs and anon keys are the public
-ones embedded in the ERP site; they are defaults under `erp` in config and can be overridden.
+How it authenticates: Supabase password sign-in to the Hub (formerly Oleum ERP) project. Since the
+Oleum Hub rename (Nov 2026) the Hub keeps its `crm_*` tables in that same project and the bridge
+updates `crm_deliveries` there with the signed-in user's token. Before that the tables lived in a
+separate CRM project reached with a token from the `crm-read-session` function; the bridge falls
+back to that only if the main project has no `crm_deliveries` table (`erp.crmTables`: `auto` |
+`local` | `legacy`). Project URLs and anon keys are the public ones embedded in the Hub site; they
+are defaults under `erp` in config and can be overridden.
+
+## Pickups: orders leaving the facility
+
+Home screen → **Orders leaving today** lists what the Hub deliveries calendar shows for today,
+grouped by driver (an order sits on its pickup day, `crm_deliveries.scheduled_date`, or with none
+set on the order's estimated delivery date, the same rule the Hub uses). Each card shows the pick
+state and the live Cultivera status. Tapping **Picked up** (or scanning the order's pick-list code),
+or **All N picked up** for a driver's load, does two things per order:
+
+1. marks it **Picked up** in the Hub (`pick_status = picked_up`, `picked_up_at = now`);
+2. releases it in Cultivera through the Hub's own `cultivera-gateway` function
+   (`fulfillmentReleaseOrder`), as the saved Hub login, so the Hub's permissions, feature switches
+   and duplicate protection apply.
+
+Cultivera only releases an **Invoiced** order. Anything else is still marked picked up, the release
+is skipped, the gun says so, and the office gets one email per burst of pickups (same mailbox as
+shortage emails). The card then stays amber with a **Release in Cultivera** button that appears once
+the order is invoiced. Undoing a release is done in the Hub (Cancel Release), not on the gun.
+
+Event log rows: `pickup_marked` / `pickup_failed`, `cultivera_released` /
+`cultivera_release_skipped` / `cultivera_release_failed`. API: `GET /api/pickups[?day=YYYY-MM-DD]`,
+`POST /api/pickups/mark {orders:[...], picker}`.
 
 ## Updating the bridge from GitHub
 

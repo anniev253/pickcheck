@@ -60,6 +60,22 @@
   .restored.show{display:block}
   .restored.open{background:var(--surface-2);border-color:var(--line);color:var(--text-2)}
   .restored b{font-family:var(--head);font-size:17px;display:block;margin-bottom:2px;color:inherit}
+  .leavegroup{margin-bottom:18px}
+  .leavegroup .ghead{display:flex;align-items:center;gap:10px;margin:0 0 8px}
+  .leavegroup .ghead .gname{font-family:var(--head,inherit);font-weight:800;font-size:15px;letter-spacing:.04em;text-transform:uppercase;color:var(--navy);flex:1;min-width:0}
+  .leavecard{background:var(--surface);border:1px solid var(--line);border-left:6px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:8px}
+  .leavecard.picked{border-left-color:var(--gold)}
+  .leavecard.gone{border-left-color:var(--go);background:linear-gradient(90deg,var(--go-bg) 0%,var(--surface) 45%)}
+  .leavecard.notpicked{border-left-color:var(--warn)}
+  .leavecard.pending{border-left-color:var(--warn);background:linear-gradient(90deg,var(--warn-bg) 0%,var(--surface) 45%)}
+  .leavecard .wait{margin-top:8px;font-size:13px;color:var(--text-2)}
+  .leavecard .top{display:flex;gap:10px;align-items:flex-start}
+  .leavecard .store{font-weight:800;font-size:16px;line-height:1.25;flex:1;min-width:0}
+  .leavecard .meta{color:var(--text-2);font-size:13px;margin-top:2px}
+  .leavecard .tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .leavecard .outcome{margin-top:8px;font-size:13px;font-weight:700}
+  .leavecard .outcome.bad{color:var(--warn)} .leavecard .outcome.good{color:var(--go)}
+  .leavecard .btn{margin-top:10px}
   .pagetitle{margin:4px 0 16px}
   .pagetitle h2{font-size:24px}
   .pagetitle .sub{color:var(--text-2);font-size:14px;margin-top:2px}
@@ -238,6 +254,7 @@
       </form>
       <div class="errbox" id="homeErr" style="margin-top:12px"></div>
     </div>
+    <button class="btn" onclick="App.openLeaving()">🚚 Orders leaving today</button>
     <div id="chooserWrap" class="card" style="display:none">
       <span class="label">That lot is on more than one open order — pick one</span>
       <div class="chooser" id="chooserList"></div>
@@ -326,6 +343,17 @@
     <div class="stack" style="margin-top:14px" id="sheetActions"></div>
   </div>
 </div>
+
+<!-- ============ LEAVING TODAY ============ -->
+<section class="screen" id="scr-leave">
+  <div class="pagetitle"><h2>Leaving today</h2><div class="sub" id="leaveSub"></div></div>
+  <div class="toolbar" style="margin:0 0 12px">
+    <button class="btn small" onclick="App.goHome()">← Home</button>
+    <button class="btn small" id="leaveRefresh" onclick="App.openLeaving()">↻ Refresh</button>
+  </div>
+  <div class="errbox" id="leaveErr" style="margin-bottom:12px"></div>
+  <div id="leaveList"></div>
+</section>
 
 <!-- ============ SUMMARY ============ -->
 <section class="screen" id="scr-summary">
@@ -732,6 +760,7 @@ const App = (() => {
   }
 
   function handleScan(text) {
+    if ($('scr-leave').classList.contains('active')) { leaveScan(text); return; }
     if ($('scr-home').classList.contains('active')) {
       const d = digits(text);
       if (d.length >= 4 && d.length <= 7) { $('orderNo').value = d; loadOrder(d); }
@@ -752,6 +781,90 @@ const App = (() => {
     result(true, linePicked(hit.l) + ' / ' + lineTarget(hit.l) + (lineDone(hit.l) ? ' — line complete' : ''), hit.l.name);
     if (orderComplete() && !order.doneNotified) checkOrderDone(); else { beep(true); setTimeout(() => revealLine(hit.li), 0); }
     if (lineDone(hit.l) && !orderComplete()) { const next = order.lines.findIndex(l => !lineDone(l) && !l.short); if (next >= 0) $('lastScan').textContent = '✓ ' + hit.l.name + ' done — next: ' + order.lines[next].name; }
+  }
+
+  /* ---------- orders leaving the facility ---------- */
+  // "Picked up" = the order has left the building: mark it Picked up on the Hub calendar and release it in Cultivera.
+  // An order Cultivera has not invoiced yet cannot be released: it is still marked picked up, and the office is emailed.
+  let leaving = { day: '', orders: [], busy: false, outcome: {} };
+  const clock = iso => iso ? new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+  const canRelease = o => !o.released && /^invoiced$/i.test(String(o.cultStatus || '').trim());
+  async function openLeaving() {
+    show('scr-leave'); document.activeElement && document.activeElement.blur();
+    $('leaveErr').style.display = 'none'; $('leaveSub').textContent = 'Loading from the Hub…'; $('leaveRefresh').disabled = true;
+    try { const r = await bridge('/api/pickups'); leaving.day = r.day; leaving.orders = r.orders || []; renderLeaving(); }
+    catch (e) { if (e.message !== 'Sign in required.') { $('leaveErr').textContent = e.message; $('leaveErr').style.display = 'block'; $('leaveSub').textContent = ''; beep(false); } }
+    finally { $('leaveRefresh').disabled = false; }
+  }
+  function renderLeaving() {
+    const list = leaving.orders, left = list.filter(o => o.pick !== 'picked_up'), unreleased = list.filter(o => o.pick === 'picked_up' && !o.released);
+    $('leaveSub').textContent = !list.length ? 'Nothing is on the Hub calendar to leave today.'
+      : (left.length ? (list.length - left.length) + ' of ' + list.length + ' picked up. Tap an order when it leaves, or scan its pick list.' : 'All ' + list.length + ' orders are picked up.')
+        + (unreleased.length ? ' ' + unreleased.length + ' left without a Cultivera release.' : '');
+    const groups = []; for (const o of list) { const name = o.driver || 'No driver set'; let g = groups.find(g => g.name === name); if (!g) groups.push(g = { name, orders: [] }); g.orders.push(o); }
+    $('leaveList').innerHTML = groups.map((g, gi) => {
+      const open = g.orders.filter(o => o.pick !== 'picked_up');
+      return '<div class="leavegroup"><div class="ghead"><div class="gname">' + esc(g.name) + ' · ' + g.orders.length + '</div>' +
+        (open.length > 1 ? '<button class="btn small primary" data-load="' + gi + '"' + (leaving.busy ? ' disabled' : '') + '>All ' + open.length + ' picked up</button>' : '') + '</div>' +
+        g.orders.map(o => {
+          const gone = o.pick === 'picked_up', pending = gone && !o.released, out = leaving.outcome[o.orderNo];
+          const cult = o.cultError ? '<span class="pill err">Cultivera: unreadable</span>' : o.released ? '<span class="pill ok">Released</span>'
+            : canRelease(o) ? (gone ? '<span class="pill warn">Invoiced · not released yet</span>' : '<span class="pill ok">Invoiced</span>')
+            : '<span class="pill warn">' + esc(o.cultStatus || 'status unknown') + ' · not invoiced</span>';
+          const pick = gone ? '<span class="pill ok">✓ Picked up' + (o.pickedUpAt ? ' ' + clock(o.pickedUpAt) : '') + '</span>' : o.pick === 'picked' ? '<span class="pill">📦 Picked</span>' : '<span class="pill warn">Not picked</span>';
+          return '<div class="leavecard ' + (pending ? 'pending' : gone ? 'gone' : o.pick === 'picked' ? 'picked' : 'notpicked') + '" id="leave-' + esc(o.orderNo) + '">' +
+            '<div class="top"><div class="store">' + esc(o.store || 'ORD-' + o.orderNo) + '</div></div>' +
+            '<div class="meta">ORD-' + esc(o.orderNo) + (o.units ? ' · ' + Number(o.units).toLocaleString() + ' units' : '') + (o.city ? ' · ' + esc(o.city) : '') + (o.deliveryDate ? ' · delivers ' + esc(o.deliveryDate.slice(5).replace('-', '/')) : '') + '</div>' +
+            '<div class="tags">' + pick + cult + '</div>' +
+            (out ? '<div class="outcome ' + (out.good ? 'good' : 'bad') + '">' + esc(out.text) + '</div>' : '') +
+            (!gone ? '<button class="btn primary" data-one="' + esc(o.orderNo) + '"' + (leaving.busy ? ' disabled' : '') + '>Picked up</button>'
+              : pending && canRelease(o) ? '<button class="btn primary" data-one="' + esc(o.orderNo) + '"' + (leaving.busy ? ' disabled' : '') + '>Release in Cultivera</button>'
+              : pending && !out ? '<div class="wait">Left the building, but not released: the office has to invoice it first. Refresh once that is done, then release it here.</div>' : '') + '</div>';
+        }).join('') + '</div>';
+    }).join('');
+    $('leaveList').querySelectorAll('[data-one]').forEach(b => b.onclick = () => askLeaving([leaving.orders.find(o => o.orderNo === b.dataset.one)]));
+    $('leaveList').querySelectorAll('[data-load]').forEach(b => b.onclick = () => { const g = groups[Number(b.dataset.load)]; askLeaving(g.orders.filter(o => o.pick !== 'picked_up'), g.name); });
+  }
+  function askLeaving(orders, loadName) {
+    orders = (orders || []).filter(Boolean);
+    if (!orders.length || leaving.busy) return;
+    const noRelease = orders.filter(o => !o.released && !canRelease(o)), notPicked = orders.filter(o => o.pick === 'none');
+    const line = o => 'ORD-' + o.orderNo + ' — ' + (o.store || '') + (o.units ? ' (' + o.units + 'u)' : '');
+    const releaseOnly = orders.every(o => o.pick === 'picked_up');
+    let msg = (releaseOnly ? 'Release in Cultivera now?' : loadName ? 'Mark ALL ' + orders.length + ' orders for ' + loadName + ' as picked up?' : 'Mark picked up?') + '\n\n' + orders.map(line).join('\n') +
+      (releaseOnly ? '\n\nAlready marked picked up. This releases it in Cultivera.' : '\n\nThis marks ' + (orders.length > 1 ? 'them' : 'it') + ' Picked up in the Hub and releases ' + (orders.length > 1 ? 'them' : 'it') + ' in Cultivera.') + ' The office undoes a release, not the gun.';
+    if (noRelease.length) msg += '\n\n⚠ NOT INVOICED YET, so Cultivera cannot release:\n' + noRelease.map(o => 'ORD-' + o.orderNo + ' (' + (o.cultStatus || 'status unknown') + ')').join('\n') + '\nStill marked picked up; the office is emailed.';
+    if (notPicked.length) msg += '\n\n⚠ Not marked picked: ' + notPicked.map(o => 'ORD-' + o.orderNo).join(', ');
+    if (!confirm(msg)) return;
+    markLeaving(orders);
+  }
+  async function markLeaving(orders) {
+    leaving.busy = true; let allGood = true, n = 0;
+    for (const o of orders) {
+      n++; $('leaveSub').textContent = 'Marking ' + n + ' of ' + orders.length + ': ORD-' + o.orderNo + '…';
+      leaving.outcome[o.orderNo] = { good: true, text: 'Working…' }; renderLeaving();
+      try {
+        const r = (await bridge('/api/pickups/mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orders: [o.orderNo], picker: state.picker }) })).results[0];
+        if (r.hub.ok) { o.pick = 'picked_up'; o.pickedUpAt = o.pickedUpAt || new Date().toISOString(); }
+        if (r.release.ok) { o.released = true; o.cultStatus = 'Released'; }
+        const good = r.hub.ok && r.release.ok; if (!good) allGood = false;
+        leaving.outcome[o.orderNo] = { good, text: good ? '✓ Picked up in the Hub · ' + (r.release.status === 'already' ? 'already released in Cultivera' : 'released in Cultivera')
+          : (r.hub.ok ? '✓ Picked up in the Hub. ' : '✕ Hub: ' + r.hub.message + ' ') + (r.release.ok ? '✓ Released in Cultivera.' : '⚠ ' + String(r.release.message).replace(/^ORD-\d+\s*/, '') + ' — office emailed.') };
+      } catch (e) {
+        allGood = false; leaving.outcome[o.orderNo] = { good: false, text: '✕ ' + e.message + ' — nothing changed, try again.' };
+        if (e.message === 'Sign in required.') break;
+      }
+      renderLeaving();
+    }
+    leaving.busy = false; renderLeaving(); beep(allGood);
+  }
+  function leaveScan(text) {
+    const d = digits(text);
+    const o = d.length >= 4 && d.length <= 7 ? leaving.orders.find(o => o.orderNo === d) : null;
+    if (!o) { $('leaveSub').textContent = d.length >= 8 ? '✕ That is a lot barcode. Scan the code on the pick list, or tap the order.' : '✕ ORD-' + (d || text) + ' is not on today\'s list.'; beep(false); return; }
+    const el = $('leave-' + o.orderNo); if (el) el.scrollIntoView({ block: 'center' });
+    if (o.pick === 'picked_up' && (o.released || !canRelease(o))) { $('leaveSub').textContent = 'ORD-' + o.orderNo + (o.released ? ' is already picked up and released.' : ' is picked up; it cannot be released until the office invoices it.'); beep(false); return; }
+    beep(true); setTimeout(() => askLeaving([o]), 50);
   }
 
   /* ---------- line sheet ---------- */
@@ -1208,7 +1321,7 @@ const App = (() => {
   }
   boot();
 
-  return { loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
+  return { openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
            currentOrderNo: () => order ? order.orderNo : '',
            openCamera: Cam.open, closeCamera: Cam.close, toggleTorch: Cam.toggleTorch, capturePhoto: Cam.capture, photoOpen: Cam.openFound, photoRetake: Cam.retake };
 })();

@@ -142,6 +142,22 @@ async function api(pathname, opts = {}, retry = true) {
   return res.json();
 }
 
+// Pickups that left with something unfinished (not released, or the Hub mark failed) are emailed to the office: one
+// email per burst, sent once the gun has been quiet for 25 seconds, so a whole driver's load makes one email.
+const pickupPending = { list: [], by: '', timer: null };
+function pickupProblems(by, bad) {
+  if (!bad.length) return;
+  pickupPending.list.push(...bad); pickupPending.by = by;
+  clearTimeout(pickupPending.timer);
+  pickupPending.timer = setTimeout(() => {
+    const list = pickupPending.list.splice(0);
+    notify.send('Pickup: ' + list.length + ' order' + (list.length > 1 ? 's' : '') + ' left the facility with something unfinished',
+      ['Marked as picked up on the gun by ' + pickupPending.by + ' at ' + new Date().toLocaleString() + '.', '',
+        ...list.map(r => 'ORD-' + r.orderNo + (r.customer ? ' (' + r.customer + ')' : '') + '\n   Hub:       ' + r.hub.message + '\n   Cultivera: ' + r.release.message), '',
+        'Orders that were not released still need "Release Order" in the Hub or Cultivera once they are invoiced.', '', '— Oleum Orders (Pick Check bridge)'].join('\n')).catch(() => {});
+  }, 25000);
+}
+async function pool(items, n, fn) { let i = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const it = items[i++]; await fn(it); } })); }
 function httpError(status, message) { const e = new Error(message); e.status = status; return e; }
 
 // ---------------------------------------------------------------- order lookup
@@ -150,12 +166,12 @@ const uniq = arr => [...new Set(arr.filter(x => x != null && String(x).trim() !=
 
 const cache = new Map(); // orderNo -> {at, data}
 
-async function getOrder(orderNoRaw) {
+async function getOrder(orderNoRaw, fresh) {
   const orderNo = String(orderNoRaw).replace(/\D/g, '');
   if (!orderNo) throw httpError(400, 'Order number must be numeric (e.g. 15537).');
 
   const hit = cache.get(orderNo);
-  if (hit && Date.now() - hit.at < cfg.cacheSeconds * 1000) return hit.data;
+  if (!fresh && hit && Date.now() - hit.at < cfg.cacheSeconds * 1000) return hit.data;
 
   const look = await api('/v1/orders/get-order-by-number/' + orderNo).catch(e => {
     if (e.status === 404) throw httpError(404, 'Order ' + orderNo + ' was not found in Cultivera.');
@@ -338,6 +354,7 @@ function buildStats(events) {
   const days = {}, orders = {};
   const dayRec = d => days[d] ||= { day: d, ordersStarted: new Set(), ordersVerified: new Set(), units: 0, scans: 0, rejected: 0, counts: 0, shorts: 0 };
   for (const e of events) {
+    if (/^(erp_|email_|pickup_|cultivera_)/.test(e.event)) continue;   // bridge bookkeeping (Hub marks, emails, pickups), not picking
     const t = Date.parse(e.timestamp);
     const d = dayRec(localDay(t));
     const o = orders[e.orderNo] ||= { orderNo: e.orderNo, customer: e.customer, picker: e.picker, first: t, last: t, finished: null, status: 'in progress', lines: 0, targetUnits: 0, units: 0, scans: 0, rejected: 0, counts: 0, shorts: 0 };
@@ -535,11 +552,93 @@ const erp = (() => {
       return record(no, { ok: true, status: 'marked', message: 'ORD-' + no + ' marked Picked in the ERP (' + why + ')' });
     } catch (e) { return record(no, { ok: false, status: 'error', message: e.message }); }
   }
-  function record(no, r) {
+  function record(no, r, okEvent = 'erp_marked', badEvent = 'erp_failed', by = 'bridge') {
     last = { at: new Date().toISOString(), orderNo: no, ...r };
     log('ERP: ' + r.message);
-    try { appendEvents([{ ts: Date.now(), picker: 'bridge', orderNo: no, customer: '', event: r.ok ? 'erp_marked' : 'erp_failed', product: '', lot: '', before: 0, after: 0, target: 0, detail: r.message }]); } catch (e) {}
+    try { appendEvents([{ ts: Date.now(), picker: by || 'bridge', orderNo: no, customer: '', event: r.ok ? okEvent : (r.status === 'skipped' ? okEvent.replace(/ed$/, 'e') + '_skipped' : badEvent), product: '', lot: '', before: 0, after: 0, target: 0, detail: r.message }]); } catch (e) {}
     return r;
+  }
+  // ---- orders leaving the facility ----
+  const dateOnly = v => { const t = String(v == null ? '' : v).trim(); if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10); const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t); return m ? m[3] + '-' + m[1].padStart(2, '0') + '-' + m[2].padStart(2, '0') : ''; };
+  const inList = arr => 'in.(' + arr.map(v => '"' + String(v).replace(/["\\]/g, '') + '"').join(',') + ')';
+  // The deliveries the Hub calendar shows on `day`. Same rule as the Hub: an order sits on its pickup day
+  // (crm_deliveries.scheduled_date) or, when none is set, on the order's estimated delivery date from crm_orders.
+  async function leaving(day) {
+    const shift = n => localDay(Date.parse(day + 'T12:00:00') + n * 86400000);
+    const cols = 'order_number,scheduled_date,delivery_date,driver,vehicle,notes,pick_status,picked_at,picked_up_at';
+    const [sched, loose] = await Promise.all([
+      crmFetch('crm_deliveries?scheduled_date=eq.' + day + '&select=' + cols + '&limit=500'),
+      crmFetch('crm_deliveries?scheduled_date=is.null&or=(delivery_date.is.null,and(delivery_date.gte.' + shift(-3) + ',delivery_date.lte.' + shift(21) + '))&select=' + cols + '&order=updated_at.desc&limit=400'),
+    ]);
+    const rows = [...(sched || []), ...(loose || [])].filter(r => r && r.order_number);
+    const info = {};   // order_number -> { store, city, units, est }
+    const nums = [...new Set(rows.map(r => r.order_number))];
+    // small batches, a few at a time: the Hub caps a reply at 1000 rows and an order can have 30+ lines
+    const batches = []; for (let i = 0; i < nums.length; i += 12) batches.push(nums.slice(i, i + 12));
+    await pool(batches, 5, async batch => {
+      const lines = await crmFetch('crm_orders?order_number=' + encodeURIComponent(inList(batch)) + '&select=order_number,client,city,units,estimated_delivery_date,submitted_date&limit=5000');
+      for (const l of lines || []) {
+        const o = info[l.order_number] ||= { store: '', city: '', units: 0, est: '' };
+        if (l.client) o.store = l.client; if (l.city) o.city = l.city;
+        o.units += Number(l.units) || 0;
+        const d = dateOnly(l.estimated_delivery_date) || dateOnly(l.submitted_date); if (d > o.est) o.est = d;
+      }
+    });
+    const seen = new Set(), out = [];
+    for (const r of rows) {
+      if (seen.has(r.order_number)) continue;
+      const o = info[r.order_number] || {};
+      const pickupDay = dateOnly(r.scheduled_date) || o.est || '';
+      if (pickupDay !== day) continue;
+      seen.add(r.order_number);
+      const st = String(r.pick_status || '').toLowerCase();
+      out.push({ orderNo: digitsOf(r.order_number), store: o.store || '', city: o.city || '', units: o.units || 0, driver: r.driver || '', vehicle: r.vehicle || '',
+        deliveryDate: dateOnly(r.delivery_date), notes: r.notes || '', pick: st === 'picked' || st === 'picked_up' ? st : 'none', pickedAt: r.picked_at || null, pickedUpAt: r.picked_up_at || null });
+    }
+    return out.sort((a, b) => (a.driver || '~').localeCompare(b.driver || '~') || a.store.localeCompare(b.store));
+  }
+  // "Mark picked up" on the Hub calendar. Returns {ok, status, message}; never throws.
+  async function markPickedUp(orderNo, by) {
+    const no = String(orderNo).replace(/\D/g, '');
+    const rec = r => record(no, r, 'pickup_marked', 'pickup_failed', by);
+    try {
+      if (!c().enabled) return rec({ ok: false, status: 'disabled', message: 'Hub link is turned off' });
+      if (!configured()) return rec({ ok: false, status: 'unconfigured', message: 'No Hub login saved' });
+      const row = await readDelivery(no);
+      if (!row) return rec({ ok: false, status: 'not_scheduled', message: 'ORD-' + no + ' is not on the Hub deliveries calendar' });
+      if (row.pick_status === 'picked_up') return rec({ ok: true, status: 'already', message: 'ORD-' + no + ' was already picked up in the Hub' });
+      const now = new Date().toISOString();
+      const upd = await crmFetch('crm_deliveries?order_number=eq.' + encodeURIComponent(row.order_number), { method: 'PATCH', body: JSON.stringify({ pick_status: 'picked_up', picked_up_at: now, updated_by: await who(), updated_at: now }) });
+      if (!upd || !upd.length) return rec({ ok: false, status: 'no_row', message: 'The Hub did not accept the picked-up update for ORD-' + no });
+      return rec({ ok: true, status: 'marked', message: 'ORD-' + no + ' marked Picked up in the Hub' + (row.pick_status === 'picked' ? '' : ' (it was not marked picked first)') });
+    } catch (e) { return rec({ ok: false, status: 'error', message: e.message }); }
+  }
+  // Release the order in Cultivera the way the Hub's own "Release Order" button does: through the Hub's cultivera-gateway
+  // function, as the saved Hub login (so the Hub's permissions, feature switches and duplicate protection all apply).
+  // cult = what getOrder() returned just now. Returns {ok, status, message}; never throws.
+  async function releaseOrder(orderNo, cult, by) {
+    const no = String(orderNo).replace(/\D/g, '');
+    const rec = r => record(no, r, 'cultivera_released', 'cultivera_release_failed', by);
+    try {
+      if (!c().enabled || !configured()) return rec({ ok: false, status: 'skipped', message: 'ORD-' + no + ' not released: the Hub link is off' });
+      if (!cult || !cult.id) return rec({ ok: false, status: 'error', message: 'ORD-' + no + ' not released: could not read the order from Cultivera' });
+      if (cult.cancelled) return rec({ ok: false, status: 'skipped', message: 'ORD-' + no + ' not released: it is cancelled in Cultivera' });
+      if (cult.released || /^released$/i.test(cult.status)) return rec({ ok: true, status: 'already', message: 'ORD-' + no + ' was already released in Cultivera' });
+      if (!/^invoiced$/i.test(String(cult.status).trim())) return rec({ ok: false, status: 'skipped', message: 'ORD-' + no + ' not released: Cultivera status is "' + (cult.status || 'unknown') + '" and an order must be Invoiced before it can be released' });
+      const call = async () => {
+        const m = await mainSession();
+        return fetch(c().mainUrl + '/functions/v1/cultivera-gateway', { method: 'POST', signal: AbortSignal.timeout(90000),
+          headers: { apikey: c().mainAnonKey, Authorization: 'Bearer ' + m.accessToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fn: 'fulfillmentReleaseOrder', body: { id: String(cult.id), Attested: false }, path: String(cult.id), confirm: true, idempotencyKey: 'gun-release-' + no + '-' + localDay(Date.now()) }) });
+      };
+      let r = await call();
+      if (r.status === 401) { main = null; r = await call(); }
+      const j = await r.json().catch(() => null);
+      if (!r.ok && !(j && j.alreadyApplied === true)) throw new Error(j && j.error ? j.error + (j.detail ? ' — ' + j.detail : '') : 'the Hub\'s Cultivera gateway answered HTTP ' + r.status);
+      if (r.ok && j && j.ok === false) throw new Error(String(j.error || 'Cultivera call failed') + (j.detail ? ' — ' + j.detail : ''));
+      cache.delete(no);
+      return rec({ ok: true, status: 'released', message: 'ORD-' + no + ' released in Cultivera' });
+    } catch (e) { return rec({ ok: false, status: 'error', message: 'ORD-' + no + ' not released: ' + e.message }); }
   }
   async function test() {
     if (!configured()) throw httpError(400, 'Enter the ERP email and password first.');
@@ -553,7 +652,7 @@ const erp = (() => {
     return { enabled: !!c().enabled, configured: configured(), email: c().email || '', markOn: c().markOn, signedIn: !!(main && Date.now() < main.exp), crmEmail: crm ? crm.email : (mode === 'local' && main ? main.email : null), canWrite: mode === 'local' ? true : (crm ? crm.matched : null), tables: mode, last };
   }
   function reset() { main = null; crm = null; mode = null; }
-  return { markPicked, readDelivery, readRecent, test, status, reset, configured, where: target };
+  return { markPicked, readDelivery, readRecent, test, status, reset, configured, where: target, leaving, markPickedUp, releaseOrder };
 })();
 
 // ---------------------------------------------------------------- email (minimal SMTP client, no dependencies)
@@ -638,7 +737,7 @@ const notify = (() => {
     return { ok: true, to: c().to };
   }
   function status() { return { enabled: !!c().enabled, configured: configured(), host: c().host, port: c().port, user: c().user, from: c().from, to: c().to, last }; }
-  return { shortage, test, status };
+  return { shortage, test, status, send };
 })();
 
 // Rebuild an order's picking progress from the event log (last 30 days): picked count per lot, shorts, and how it ended.
@@ -886,6 +985,37 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && (m = p.match(/^\/api\/erp\/mark\/(\d+)$/))) { const b = await readBody(req).catch(() => ({})); return send(res, 200, await erp.markPicked(m[1], clip(b.why, 400) || 'marked from the reports page', b.at)); }
       if ((m = p.match(/^\/api\/erp\/delivery\/(\d+)$/))) { const row = await erp.readDelivery(m[1]); return send(res, 200, { delivery: row }); }
       if (p === '/api/erp/recent') return send(res, 200, await erp.readRecent());
+      // Orders leaving the facility. GET lists the Hub calendar's deliveries for a day with their live Cultivera status;
+      // POST marks orders picked up in the Hub and releases them in Cultivera.
+      if (p === '/api/pickups' && isGet) {
+        if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on at /admin to use pickups.' });
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('day') || '') ? url.searchParams.get('day') : localDay(Date.now());
+        const list = await erp.leaving(day);
+        await pool(list, 6, async o => {
+          try { const c = await getOrder(o.orderNo); o.cultStatus = c.released ? 'Released' : (c.status || ''); o.released = !!c.released; o.cancelled = !!c.cancelled; if (!o.store) o.store = c.customer || ''; }
+          catch (e) { o.cultStatus = ''; o.cultError = e.message; }
+        });
+        return send(res, 200, { day, orders: list });
+      }
+      if (req.method === 'POST' && p === '/api/pickups/mark') {
+        const body = await readBody(req);
+        const nos = [...new Set((Array.isArray(body.orders) ? body.orders : []).map(n => String(n).replace(/\D/g, '')).filter(Boolean))].slice(0, 60);
+        if (!nos.length) return send(res, 400, { error: 'No orders given.' });
+        const by = clip(body.picker, 60) || cfg.pickerName;
+        lastEventAt = Date.now();
+        const results = [];
+        for (const no of nos) {
+          let cult = null, cultError = '';
+          try { cult = await getOrder(no, true); } catch (e) { cultError = e.message; }
+          const hub = await erp.markPickedUp(no, by);
+          const release = await erp.releaseOrder(no, cult, by);
+          results.push({ orderNo: no, customer: cult ? cult.customer : '', hub, release, cultError });
+        }
+        lastEventAt = Date.now();
+        send(res, 200, { results });
+        pickupProblems(by, results.filter(r => !r.hub.ok || !r.release.ok));
+        return;
+      }
       if (req.method === 'POST' && p === '/api/settings/erp') {
         const body = await readBody(req);
         const patch = { erp: {} };
