@@ -142,7 +142,7 @@ function buildIndex(tables, cfg) {
       let last = last4I >= 0 ? String(r[last4I] || '').replace(/\D/g, '') : '';
       if (last.length > 0 && last.length < 4) last = last.padStart(4, '0');   // Excel drops leading zeros from "0367"
       if (last.length >= 4) { if (!byLast.has(last)) byLast.set(last, []); byLast.get(last).push({ loc, name, type, sheet }); }
-      if (name) entries.push({ name, type, loc, sheet, sheetType: normType(sheet) });
+      if (name) entries.push({ name, type, loc, sheet, sheetType: normType(sheet), hasBarcode: last.length >= 4 });
       n++;
     }
     sheetsUsed.push(sheet + ' (' + n + ')');
@@ -257,11 +257,16 @@ function create(cfg, log) {
   function lookup(line) {
     if (!index) return null;
     const pname = ' ' + norm(line.name) + ' ', strain = norm(line.strain), ltype = norm(line.type);
+    // A 2 pack and a 5 pack are different products on different shelves: when the sheet row and the product both state a
+    // pack count, the counts must agree. A row with no count ("SUGAR CONE") fits either.
+    const packOf = t => { const m = String(t || '').match(/(d+)s*(?:pack|pk)/i); return m ? +m[1] : 0; };
+    const linePack = packOf(line.name);
+    const packFits = t => { const p = packOf(t); return !p || !linePack || p === linePack; };
     // Does a sheet row belong to this product? Same item name (exact strain, phrase in the product name, or a truncated
     // sheet name) AND, when the row carries a product type, the same product line.
     const rowNameFits = e => (!e.name || (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name))) || nearName(e.name, strain))
       && (!e.type || sameLineType(e.type));
-    const sameLineType = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b; };
+    const sameLineType = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b && packFits(t); };
     // The product's own line ("live resin cartridge", "honey crystal", "neon vaporizer"), from its Cultivera name.
     const pline = norm(productLine(line.name, line.strain));
     // A sheet row's type must be the SAME product line, not merely share words: "live resin" must not claim a
@@ -289,14 +294,17 @@ function create(cfg, log) {
     }
     const restricted = !!line.sample || overstockOnly.some(t => pname.includes(' ' + t + ' '));
     let slot = null, slotScore = 0, over = null, overScore = 0;
-    const sameLine = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b; };
+    const sameLine = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b && packFits(t); };
     for (const e of index.entries) {
       // exact strain, the strain phrase inside the product name, or a truncated sheet name ("bubblegum gelat") that starts the strain
       const nameHit = (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name))) || nearName(e.name, strain);
       if (!nameHit) continue;
       // the row's product type (or its tab name) must be this product's line, or equal Cultivera's type field when present
-      const typeHit = sameLine(e.type) || sameLine(e.sheetType) || (ltype && core(ltype) === core(e.type));
+      const typeHit = (sameLine(e.type) || sameLine(e.sheetType) || (ltype && core(ltype) === core(e.type))) && packFits(e.type);
       if (!typeHit) continue;
+      // An overstock row that carries a barcode is one particular lot on that shelf. It is matched by that barcode
+      // (above) and never by name alone: another lot of the same item is not on the overstock shelf.
+      if (isOverstock(e.sheet) && e.hasBarcode) continue;
       const score = e.name.length * 2 + e.type.length + (strain === e.name ? 5 : 0);
       if (isOverstock(e.sheet)) { if (score > overScore) { over = e; overScore = score; } }
       else if (!restricted && score > slotScore) { slot = e; slotScore = score; }
