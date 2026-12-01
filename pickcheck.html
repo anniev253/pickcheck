@@ -243,9 +243,8 @@
 
 <!-- ============ HOME ============ -->
 <section class="screen" id="scr-home">
-  <div class="pagetitle"><h2>Pick an order</h2><div class="sub">Take a photo of the pick list, or type the order number.</div></div>
+  <div class="pagetitle"><h2>Pick an order</h2><div class="sub">Scan the pick list or an item with the trigger, or type the order number.</div></div>
   <div class="stack">
-    <button class="btn primary cambtn" onclick="App.openCamera('photo')">📷 Photo of pick list</button>
     <div class="card">
       <span class="label">Order number</span>
       <form class="orderentry" onsubmit="event.preventDefault();App.loadOrder(document.getElementById('orderNo').value)">
@@ -1320,7 +1319,6 @@ const App = (() => {
     if (state.active && state.orders[state.active]) { order = state.orders[state.active]; enterPick(); renderPickerName(); }
     else { renderHome(); show('scr-home'); }
     flush();
-    setTimeout(Cam.prewarm, 2500);
   }
   boot();
 
