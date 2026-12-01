@@ -37,7 +37,67 @@ async function api(p, body) {
   return j;
 }
 
+// ---- plan: what the manifest run should do for one pickup day -------------------------------------------------------
+// Target day: Mon/Tue/Wed -> tomorrow; Thursday -> the coming Monday (nothing leaves on Friday); Fri/Sat/Sun -> no run.
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+function targetDay(now = new Date()) {
+  const dow = now.getDay();                                   // 0 Sun .. 6 Sat
+  if (dow === 0 || dow >= 5) return null;
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (dow === 4 ? 4 : 1));
+  return ymd(d);
+}
+async function plan(dayArg) {
+  const today = ymd(new Date());
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(dayArg || '') ? dayArg : targetDay();
+  if (!day) return { ok: true, today, targetDay: null, note: 'No manifest run on Friday, Saturday or Sunday.', orders: [] };
+  const r = await api('/api/pickups?day=' + day);
+  if (!r || !Array.isArray(r.orders)) throw new Error((r && r.error) || 'the bridge did not return the orders leaving ' + day);
+  const sh = await api('/api/shortages?days=30');
+  if (!sh || !Array.isArray(sh.shortages)) throw new Error((sh && sh.error) || 'the bridge did not return the shortage list');
+  const orders = r.orders.map(o => {
+    const no = String(o.orderNo), driver = String(o.driver || '').trim(), vehicle = String(o.vehicle || '').trim();
+    const status = String(o.cultStatus || '').trim(), delivers = String(o.deliveryDate || '').slice(0, 10);
+    const shortages = sh.shortages.filter(x => String(x.orderNo) === no).map(x => x.product + ': found ' + x.found + ' of ' + x.ordered);
+    const out = { orderNo: no, store: o.store || '', city: o.city || '', units: o.units, driver: driver || null, vehicle: vehicle || null, delivers: delivers || null, status: o.released ? 'Released' : status, picked: o.pick || 'none', shortages };
+    const skip = why => Object.assign(out, { action: 'skip', reason: why });
+    if (o.cancelled) return skip('cancelled in Cultivera');
+    if (o.released) return skip('already released');
+    if (status === 'Invoiced') return skip('already invoiced (check whether the invoice email went out)');
+    if (!/^(Sublotted|Manifested|Quarantined)$/.test(status)) return skip('status is ' + (status || 'unknown') + ', not Sublotted');
+    if (shortages.length) return Object.assign(skip('unresolved shortage'), { shortageBlocked: true });
+    if (!driver || /needs driver/i.test(driver)) return skip('no driver on the delivery');
+    const third = /terpene/i.test(driver);
+    if (!third && !vehicle) return skip('in-house driver ' + driver + ' has no vehicle on the delivery');
+    if (!delivers) return skip('no delivery date on the delivery');
+    if (delivers < day) return skip('delivery date ' + delivers + ' is before the pickup day');
+    return Object.assign(out, {
+      action: status === 'Sublotted' ? 'manifest, invoice, email' : 'invoice, email (already manifested)',
+      method: third ? 'Third-Party Agent' : 'Delivery (our driver)', agent: third ? 'TERPENE TRANSIT' : null,
+      departure: day + 'T08:00', arrival: delivers + 'T17:00',
+      route: 'Oleum Labs to ' + (o.store || 'the store') + (o.city ? ', ' + o.city : '') + ' by the most direct route',
+    });
+  });
+  // Sample orders (every line is a sample) belong to the sample manifest routine, not this run: skip them.
+  const todo = orders.filter(o => o.action !== 'skip');
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(4, todo.length) }, async () => {
+    while (i < todo.length) {
+      const o = todo[i++];
+      try {
+        const d = await api('/api/order/' + o.orderNo), lines = (d && d.lines) || [];
+        if (!lines.length) throw new Error((d && d.error) || 'no lines');
+        const samples = lines.filter(l => l.sample).length;
+        if (samples) { for (const k of ['method', 'agent', 'departure', 'arrival', 'route']) delete o[k]; Object.assign(o, { action: 'skip', reason: samples === lines.length ? 'sample order (handled by the sample manifest routine)' : 'has ' + samples + ' sample line(s) among ' + lines.length + ': do by hand', sample: true }); }
+      } catch (e) { for (const k of ['method', 'agent', 'departure', 'arrival', 'route']) delete o[k]; Object.assign(o, { action: 'skip', reason: 'could not read the order from Cultivera (' + e.message + ')' }); }
+    }
+  }));
+  return { ok: true, today, targetDay: day, count: orders.length, toDo: orders.filter(o => o.action !== 'skip').map(o => o.orderNo),
+    shortageBlocked: orders.filter(o => o.shortageBlocked).map(o => o.orderNo), orders };
+}
+
 (async () => {
+  if (process.argv[2] === 'plan') { console.log(JSON.stringify(await plan(process.argv[3]), null, 1)); return; }
   const [mode, ...rest] = process.argv.slice(2);
   const orders = [...new Set(rest.map(x => String(x).replace(/\D/g, '')).filter(Boolean))];
   if (!/^(check|remind)$/.test(mode || '') || !orders.length) { console.log(JSON.stringify({ ok: false, error: 'usage: manifest-shortages.js check|remind <order numbers>' })); process.exit(2); }
