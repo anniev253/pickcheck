@@ -205,7 +205,7 @@ async function getOrder(orderNoRaw, fresh) {
     if (!hit) continue;
     l.location = hit.line || '';
     l.locationSource = hit.source;
-    for (const a of l.allocs) a.location = hit.lots[a.barcodes[0]] || (hit.source === 'sheet' ? hit.line : '') || a.location;
+    for (const a of l.allocs) a.location = hit.lots[a.barcodes[0]] || hit.byName || a.location;   // a lot not on the sheet by barcode shows the slot its name points to
   }
 
   const data = {

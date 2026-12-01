@@ -102,6 +102,21 @@ const norm = s => String(s || '').toLowerCase().replace(/\*[^*]*\*/g, ' ').repla
 const TYPE_ALIASES = { lr: 'live resin', cr: 'cured resin', hc: 'honey crystal', ld: 'liquid diamond', cart: 'cartridge', carts: 'cartridge', vape: 'vape', vapes: 'vape' };
 const normType = s => norm(s).split(' ').map(w => TYPE_ALIASES[w] || w).join(' ').trim();
 
+// A sheet name typed slightly wrong still means the same item: "LAVE CAKE" is Lava Cake. One wrong, missing or extra
+// letter is allowed on names of 5+ letters, two on names of 9+; short names ("GG4", "GMO") must match exactly.
+function nearName(a, b) {
+  if (!a || !b || a === b) return !!a && a === b;
+  const short = Math.min(a.length, b.length), max = short >= 9 ? 2 : short >= 5 ? 1 : 0;
+  if (!max || Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length] <= max;
+}
+
 function findCol(header, wanted) {
   if (!wanted) return -1;
   const w = wanted.toLowerCase().trim();
@@ -244,7 +259,7 @@ function create(cfg, log) {
     const pname = ' ' + norm(line.name) + ' ', strain = norm(line.strain), ltype = norm(line.type);
     // Does a sheet row belong to this product? Same item name (exact strain, phrase in the product name, or a truncated
     // sheet name) AND, when the row carries a product type, the same product line.
-    const rowNameFits = e => (!e.name || (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name))))
+    const rowNameFits = e => (!e.name || (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name))) || nearName(e.name, strain))
       && (!e.type || sameLineType(e.type));
     const sameLineType = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b; };
     // The product's own line ("live resin cartridge", "honey crystal", "neon vaporizer"), from its Cultivera name.
@@ -263,7 +278,10 @@ function create(cfg, log) {
           const rows = index.byLast.get(d.slice(-n)); if (!rows) continue;
           // A full barcode is proof on its own. A short key (only the ending digits on the sheet) could belong to another
           // lot, so it counts only when the row's item name also fits this product.
-          const ok = n >= 12 ? rows : rows.filter(rowNameFits);
+          let ok = n >= 12 ? rows : rows.filter(rowNameFits);
+          // The sheet's digits end this lot's barcode and the row is the same product line: with 5+ digits that is the
+          // lot, whatever the row's item name says (a misspelt or abbreviated name must not hide the slot).
+          if (!ok.length && n >= 5) ok = rows.filter(e => e.type && sameLineType(e.type));
           if (ok.length) hit = ok[0].loc;
         }
         if (hit) { lots[a.barcodes[0]] = hit; break; }
@@ -274,7 +292,7 @@ function create(cfg, log) {
     const sameLine = t => { const a = core(t), b = core(pline); return !!a && !!b && a === b; };
     for (const e of index.entries) {
       // exact strain, the strain phrase inside the product name, or a truncated sheet name ("bubblegum gelat") that starts the strain
-      const nameHit = (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name)));
+      const nameHit = (strain && e.name === strain) || pname.includes(' ' + e.name + ' ') || (e.name.length >= 6 && (strain.startsWith(e.name) || pname.includes(' ' + e.name))) || nearName(e.name, strain);
       if (!nameHit) continue;
       // the row's product type (or its tab name) must be this product's line, or equal Cultivera's type field when present
       const typeHit = sameLine(e.type) || sameLine(e.sheetType) || (ltype && core(ltype) === core(e.type));
@@ -285,8 +303,10 @@ function create(cfg, log) {
     }
     const parts = [slot && slot.loc, over && over.loc].filter(Boolean);
     const lotLocs = [...new Set(Object.values(lots))];
-    if (lotLocs.length) return { line: lotLocs.join(' · '), lots, source: 'barcode', restricted };
-    if (parts.length) return { line: parts.join(' · '), lots, source: 'sheet', restricted };
+    // byName: the slot the item's name points to, for a lot of this line whose own barcode is not on the sheet.
+    const byName = parts.join(' · ');
+    if (lotLocs.length) return { line: [...new Set([...lotLocs, ...(Object.keys(lots).length < (line.allocs || []).length ? parts : [])])].join(' · '), lots, byName, source: 'barcode', restricted };
+    if (parts.length) return { line: byName, lots, byName, source: 'sheet', restricted };
     const fallback = productLine(line.name, line.strain);
     return { line: fallback || null, lots, source: fallback ? 'productLine' : 'none', restricted };
   }
