@@ -243,7 +243,7 @@
 
 <!-- ============ HOME ============ -->
 <section class="screen" id="scr-home">
-  <div class="pagetitle"><h2>Pick an order</h2><div class="sub">Scan the pick list or an item with the trigger, or type the order number.</div></div>
+  <div class="pagetitle"><h2>Pick an order</h2><div class="sub">Type the order number, then tap Load.</div></div>
   <div class="stack">
     <div class="card">
       <span class="label">Order number</span>
@@ -598,8 +598,16 @@ const App = (() => {
     if (order) order.qtyResolved = [];
   }
 
+  // The home screen takes a TYPED order number only. A trigger scan there (pick-list code or an item) is refused with a
+  // message, including a scan that lands in the order-number box as a burst of keystrokes.
+  let homeScanAt = 0;
+  function homeScanBlocked() {
+    homeScanAt = Date.now(); $('orderNo').value = '';
+    $('homeErr').textContent = 'Type the order number in the box, then tap Load. Scanning does not open an order here.'; $('homeErr').style.display = 'block'; beep(false);
+  }
   async function loadOrder(input) {
     const no = String(input || '').replace(/\D/g, '');
+    if (Date.now() - homeScanAt < 800) return;          // the Enter that ends a refused scan
     const err = $('homeErr'); err.style.display = 'none';
     if (!no) { err.textContent = 'Enter the order number first.'; err.style.display = 'block'; return; }
     if (state.orders[no] && !state.orders[no].finished) { order = state.orders[no]; state.active = no; save(); enterPick(); return; }
@@ -761,10 +769,7 @@ const App = (() => {
   function handleScan(text) {
     if ($('scr-leave').classList.contains('active')) { leaveScan(text); return; }
     if ($('scr-home').classList.contains('active')) {
-      const d = digits(text);
-      if (d.length >= 4 && d.length <= 7) { $('orderNo').value = d; loadOrder(d); }
-      else if (d.length >= 8) findOrderByLot(text);
-      else { $('homeErr').textContent = 'That barcode is not an order number or a lot: ' + text; $('homeErr').style.display = 'block'; beep(false); }
+      homeScanBlocked();   // orders are opened by typing the number: a scan here opens nothing
       return;
     }
     if (!$('scr-pick').classList.contains('active') || !order) return;
@@ -1088,6 +1093,18 @@ const App = (() => {
   document.addEventListener('click', () => setTimeout(focusWedge, 50));
   document.addEventListener('touchend', () => setTimeout(focusWedge, 50), { passive: true });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') focusWedge(); });
+
+  // The order-number box: a scanner types far faster than a thumb. Three keystrokes in a row less than 50 ms apart, or
+  // four characters arriving in one piece, is a scan and is refused.
+  let orderInAt = 0, orderInFast = 0, orderInLen = 0;
+  $('orderNo').addEventListener('input', () => {
+    const now = Date.now(), v = $('orderNo').value;
+    if (now - homeScanAt < 800) { $('orderNo').value = ''; orderInLen = 0; return; }           // the rest of a refused scan
+    orderInFast = (v.length > orderInLen && now - orderInAt < 50) ? orderInFast + 1 : 0;
+    if (v.length - orderInLen >= 4) orderInFast = 3;
+    orderInAt = now; orderInLen = v.length;
+    if (orderInFast >= 3) { orderInFast = 0; orderInLen = 0; homeScanBlocked(); }
+  });
 
   // The Key-in box: a scan typed into it (long burst) submits itself, so the picker never has to tap Go after a trigger pull.
   let keyInTimer = 0, keyInAt = 0, keyInLen = 0;
