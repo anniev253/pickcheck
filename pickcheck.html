@@ -965,18 +965,20 @@ const App = (() => {
     const probs = order.lines.filter(l => lineStatus(l).cls === 'err');          // missing or over, not declared short
     const shorts = shortLines();
     const v = $('sumVerdict');
+    // The way out sits right under the verdict, so nobody scrolls past every line to leave: Home when the order is done, back to picking when it is not.
+    const topBtn = done => '<button class="btn' + (done ? ' primary' : '') + '" style="margin-top:14px" onclick="App.' + (done ? 'goHome' : 'backToPick') + '()">' + (done ? 'Home · next order' : '← Back to picking') + '</button>';
     const picked = order.lines.reduce((s, l) => s + Math.min(linePicked(l), lineTarget(l)), 0), target = order.lines.reduce((s, l) => s + lineTarget(l), 0);
     const shortDetail = shorts.map(l => l.name + ' (lot ' + l.allocs.map(a => '…' + a.barcodes[0].slice(-4)).join(' ') + '): found ' + linePicked(l) + ' of ' + lineTarget(l)).join('; ');
     if (probs.length) {
       logEvent('order_issues', { before: picked, after: order.lines.length - probs.length - shorts.length, target, detail: probs.map(l => lineStatus(l).text + ': ' + l.name).join('; ') + (shorts.length ? '; SHORT: ' + shortDetail : '') });
-      v.innerHTML = '<h2 style="color:var(--warn)">⚠ ' + probs.length + ' line' + (probs.length > 1 ? 's' : '') + ' off</h2><p class="muted" style="margin:6px 0 0">Lines marked MISSING have not been picked and not been declared short. Pick them, or open the line and mark it short, then Finish again.</p>';
+      v.innerHTML = '<h2 style="color:var(--warn)">⚠ ' + probs.length + ' line' + (probs.length > 1 ? 's' : '') + ' off</h2><p class="muted" style="margin:6px 0 0">Lines marked MISSING have not been picked and not been declared short. Pick them, or open the line and mark it short, then Finish again.</p>' + topBtn(false);
     } else if (shorts.length) {
       logEvent('order_short', { before: picked, after: order.lines.length - shorts.length, target, detail: shortDetail });
-      v.innerHTML = '<h2 style="color:var(--warn)">✓ Complete with ' + shorts.length + ' short line' + (shorts.length > 1 ? 's' : '') + '</h2><p class="muted" style="margin:6px 0 0">' + picked + ' of ' + target + ' units picked. The office was notified of the shortage when it was marked; the order is done on the gun.</p>';
+      v.innerHTML = '<h2 style="color:var(--warn)">✓ Complete with ' + shorts.length + ' short line' + (shorts.length > 1 ? 's' : '') + '</h2><p class="muted" style="margin:6px 0 0">' + picked + ' of ' + target + ' units picked. The office was notified of the shortage when it was marked; the order is done on the gun.</p>' + topBtn(true);
       order.finished = true;
     } else {
       logEvent('order_verified', { before: picked, after: order.lines.length, target, detail: 'all lots match' });
-      v.innerHTML = '<h2 style="color:var(--go)">✓ Order verified</h2><p class="muted" style="margin:6px 0 0">Every lot matches Cultivera — ' + order.lines.length + ' lines, ' + target + ' units. Clear to manifest.</p>';
+      v.innerHTML = '<h2 style="color:var(--go)">✓ Order verified</h2><p class="muted" style="margin:6px 0 0">Every lot matches Cultivera — ' + order.lines.length + ' lines, ' + target + ' units. Clear to manifest.</p>' + topBtn(true);
       order.finished = true;
     }
     save();
@@ -989,6 +991,7 @@ const App = (() => {
       s.appendChild(d);
     });
     show('scr-summary');
+    window.scrollTo(0, 0);
   }
 
   function copyReport() {
