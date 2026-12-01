@@ -960,6 +960,20 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/notify/status') return send(res, 200, notify.status());
       if (req.method === 'POST' && p === '/api/notify/test') return send(res, 200, await notify.test());
       if (p === '/api/shortages') return send(res, 200, { shortages: openShortages(Number(url.searchParams.get('days')) || 14) });
+      // The daily manifest run skips an order that still has an open shortage and asks for the shortage to be emailed again:
+      // ONE email listing every open shortage on the orders it names. Orders with nothing open are ignored.
+      if (req.method === 'POST' && p === '/api/shortages/remind') {
+        const body = await readBody(req);
+        const want = new Set((Array.isArray(body.orders) ? body.orders : []).map(x => String(x).replace(/\D/g, '')).filter(Boolean));
+        const open = openShortages(Number(body.days) || 30).filter(x => want.has(String(x.orderNo)));
+        if (!open.length) return send(res, 200, { ok: true, sent: false, shortages: [] });
+        const nos = [...new Set(open.map(x => x.orderNo))];
+        const r = await notify.send('Not manifested: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (unresolved shortage)',
+          [clip(body.reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
+            ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
+            'To clear one: correct the quantity on the order (the gun picks it up on Refresh), have the picker find the units and finish the line, or press Resolve on the Shortages panel of the reports page. Then manifest the order.', '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
+        return send(res, 200, { ok: !!r.ok, sent: !!r.ok, message: r.message, orders: nos, shortages: open });
+      }
       if (req.method === 'POST' && p === '/api/shortages/resolve') {                 // office clears a shortage from the reports page
         const body = await readBody(req);
         const orderNo = clip(body.orderNo, 12), product = clip(body.product, 120);
