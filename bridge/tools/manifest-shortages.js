@@ -78,7 +78,7 @@ async function plan(dayArg) {
       route: 'Oleum Labs to ' + (o.store || 'the store') + (o.city ? ', ' + o.city : '') + ' by the most direct route',
     });
   });
-  // Sample orders (every line is a sample) belong to the sample manifest routine, not this run: skip them.
+  // Sample orders are part of the run like any other order (Annie, 2026-12-03): they are only labelled here.
   const todo = orders.filter(o => o.action !== 'skip');
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(4, todo.length) }, async () => {
@@ -88,7 +88,7 @@ async function plan(dayArg) {
         const d = await api('/api/order/' + o.orderNo), lines = (d && d.lines) || [];
         if (!lines.length) throw new Error((d && d.error) || 'no lines');
         const samples = lines.filter(l => l.sample).length;
-        if (samples) { for (const k of ['method', 'agent', 'departure', 'arrival', 'route']) delete o[k]; Object.assign(o, { action: 'skip', reason: samples === lines.length ? 'sample order (handled by the sample manifest routine)' : 'has ' + samples + ' sample line(s) among ' + lines.length + ': do by hand', sample: true }); }
+        if (samples) o.sample = samples === lines.length ? 'sample order' : samples + ' sample line(s) of ' + lines.length;
       } catch (e) { for (const k of ['method', 'agent', 'departure', 'arrival', 'route']) delete o[k]; Object.assign(o, { action: 'skip', reason: 'could not read the order from Cultivera (' + e.message + ')' }); }
     }
   }));

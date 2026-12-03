@@ -165,7 +165,7 @@ server (about $5/month) with exactly the same files; the gun would not notice th
 
 - `/` the pick app (gun, phone)
 - `/reports` pick numbers, orders, shortages reported from the gun, event log
-- `/admin` bridge software (version, update, roll back), shortage email settings, ERP link
+- `/admin` bridge software (version, update, roll back), shortage email settings, ERP link, daily manifest run
 - `/picklist/<orderNo>` printable pick list with QR code and locations
 
 ## Shortages: what the picker does, what the office gets
@@ -232,6 +232,49 @@ the order is invoiced. Undoing a release is done in the Hub (Cancel Release), no
 Event log rows: `pickup_marked` / `pickup_failed`, `cultivera_released` /
 `cultivera_release_skipped` / `cultivera_release_failed`. API: `GET /api/pickups[?day=YYYY-MM-DD]`,
 `POST /api/pickups/mark {orders:[...], picker}`.
+
+## Daily manifest run (Mon to Thu, through the Hub)
+
+Monday to Thursday at 2:00 pm the bridge manifests, invoices and emails the orders leaving on the
+next pickup day: tomorrow, or the coming Monday when it runs on a Thursday (nothing leaves Friday).
+It runs on the warehouse PC with the saved Hub login, so no laptop, browser or Claude session has to
+be open. Switch and settings: `/admin` → **Daily manifest run**.
+
+Modes (`manifest.mode` in config, changed from `/admin`):
+
+- **preview** (the default): does every check, files nothing, emails what it would have done.
+- **live**: files the manifests and invoices and emails the stores.
+- **off**.
+
+Per order on the Hub calendar for that day, by Cultivera status: Sublotted → manifest, start
+quarantine, invoice, email; Manifested / Quarantined → invoice, email; Invoiced → only the email, and
+only if an earlier run invoiced it without getting the email out. Everything goes through the Hub's
+`cultivera-gateway` function (`fulfillmentSaveAndManifestOrder`, `fulfillmentStartQuarantine`,
+`fulfillmentInvoiceOrder`, `fulfillmentEmailInvoice`), the same calls the Hub's buttons make, so the
+Hub's permissions and switches apply. It never cancels, releases, shorts or reschedules anything.
+
+Rules:
+
+- An order with an unresolved gun shortage is skipped and its shortages are emailed again (one email).
+- Sample orders are treated like any other order.
+- Third-party carrier (the card's driver matches a Cultivera delivery agent, e.g. Terpene Transit) or
+  our own driver and vehicle (matched to Cultivera by name and plate). No match → skipped, with the reason.
+- Departure is the pickup day at 08:00, arrival the card's delivery date at 17:00
+  (`manifest.departure`, `manifest.arrival`). Route: the one saved on the order, else
+  "Oleum Labs to <store>, <city> by the most direct route".
+- CCRS contact: a blank or invalid store email is filled with `manifest.fallbackEmail`
+  (info@oleumlabs.com) before manifesting; a blank store phone is taken from the store's contacts.
+  This needs the Hub switch `ccrsUpdateCcrsInfo` (table `cultivera_endpoint_flags`) to be on; while it
+  is off, an order with a blank CCRS contact is skipped and the summary says so.
+- The invoice email goes to every contact of the store with the manifest, COAs and WCIA link; a store
+  with no contact email gets it sent to `manifest.fallbackEmail`.
+- One summary email per run (done / failed / skipped with reasons); the same text is on `/admin`.
+- If the PC was off at 2:00 pm the run starts when the bridge is back that day and says it was late;
+  a run day missed entirely, or a run cut off by a restart, is reported by email.
+
+Record: `data/manifest-runs.json`. Event log rows: `manifest_done`, `manifest_failed`. API:
+`GET /api/manifest/status`, `POST /api/manifest/run {mode, day, confirm}`,
+`POST /api/settings/manifest {mode, hour, minute}`.
 
 ## Updating the bridge from GitHub
 

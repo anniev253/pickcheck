@@ -55,7 +55,7 @@
 <div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Admin</span><nav><a href="/reports">Reports</a><a href="/admin" class="on">Admin</a><a href="/">Pick app</a></nav></div>
 <div class="wrap">
   <h1>Admin</h1>
-  <p class="lead">Bridge software, shortage emails and the ERP link. Pick numbers live on the <a href="/reports">Reports</a> page.</p>
+  <p class="lead">Bridge software, shortage emails, the ERP link and the daily manifest run. Pick numbers live on the <a href="/reports">Reports</a> page.</p>
   <div class="notice" id="updBox" style="margin:14px 0 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
     <div style="flex:1;min-width:240px"><div style="font-weight:700">Bridge software</div><div class="muted" id="updText">Checking version…</div></div>
     <button id="updBtn" class="range-btn" style="display:none">Update now</button>
@@ -104,6 +104,31 @@
         <span class="muted" id="erpResult" style="font-size:13px"></span>
       </div>
       <div class="tablewrap" id="erpRecentWrap" style="display:none;margin-top:10px"><table id="erpRecentTable"></table></div>
+    </div>
+  </div>
+  <div class="notice" id="mfBox" style="margin:10px 0 0">
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+      <div style="flex:1;min-width:240px"><div style="font-weight:700">Daily manifest run</div><div class="muted" id="mfText">Checking…</div></div>
+      <button class="range-btn secondary" id="mfToggle">Settings</button>
+    </div>
+    <div id="mfForm" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+      <div class="muted" style="margin-bottom:8px">Monday to Thursday the bridge manifests, invoices and emails the orders leaving on the next pickup day (Thursday does Monday), through the Hub with the ERP login above. An order with an unresolved gun shortage is skipped and the shortage is emailed again. A summary is emailed after every run. <b>Preview</b> does every check and emails what it would do, but files nothing. <b>Live</b> files the manifests, invoices and store emails.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="mfMode" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px"><option value="off">Off</option><option value="preview">Preview (files nothing)</option><option value="live">Live</option></select>
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px">at <input id="mfTime" type="time" style="font-family:var(--sans);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px"></label>
+        <button class="range-btn" id="mfSave">Save</button>
+        <span class="muted" id="mfResult" style="font-size:13px"></span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px">Pickup day <input id="mfDay" type="date" style="font-family:var(--sans);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px"></label>
+        <button class="range-btn secondary" id="mfPreview">Preview now</button>
+        <button class="range-btn secondary" id="mfLive">Run now (live)</button>
+        <span class="muted" id="mfRunResult" style="font-size:13px"></span>
+      </div>
+      <div id="mfLastWrap" style="display:none;margin-top:12px">
+        <div style="font-weight:700;font-size:13px" id="mfLastTitle"></div>
+        <pre id="mfLast" style="white-space:pre-wrap;font-size:12.5px;line-height:1.45;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0 0;max-height:420px;overflow:auto"></pre>
+      </div>
     </div>
   </div>
 </div>
@@ -225,5 +250,45 @@
     catch (e) { $('mailResult').textContent = 'Test failed: ' + e.message; }
   };
   mailStatus();
+
+  /* ---- daily manifest run ---- */
+  const p2 = n => String(n).padStart(2, '0');
+  const dayTxt = d => d ? new Date(d + 'T12:00:00').toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) : '';
+  let mfPoll = null, mfFilled = false;
+  async function mfStatus() {
+    try {
+      const s = await fetch('/api/manifest/status', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json()); if (s.error) throw new Error(s.error);
+      const at = new Date(2000, 0, 1, s.hour, s.minute).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      if (!mfFilled) { $('mfMode').value = s.mode; $('mfTime').value = p2(s.hour) + ':' + p2(s.minute); if (s.targetDay) $('mfDay').value = s.targetDay; mfFilled = true; }
+      const last = s.runs[0];
+      const lastTxt = last ? ' Last: ' + fmtWhen(last.startedAt) + ', ' + last.mode + ' for ' + dayTxt(last.day) + (last.status === 'finished' && last.counts ? (last.mode === 'live' ? ': ' + last.counts.done + ' done, ' + last.counts.failed + ' failed, ' + last.counts.skipped + ' skipped' : ': would do ' + last.counts.todo + ', skip ' + last.counts.skipped) : ': ' + last.status + (last.error ? ' (' + last.error + ')' : '')) + '.' : '';
+      $('mfText').textContent = s.running ? 'Running now (' + s.running.mode + ' for ' + dayTxt(s.running.day) + '): ' + s.running.step + '…'
+        : (!s.hubReady ? 'Needs the ERP link above to be on. ' : '') + (!s.emailReady ? 'Shortage emails are off, so no summary can be emailed. ' : '')
+          + (s.mode === 'off' ? 'Off.' : s.mode === 'preview' ? 'Preview: Mon to Thu at ' + at + ' it emails what it would do and files nothing.' : 'LIVE: Mon to Thu at ' + at + ' it manifests, invoices and emails the next pickup day\'s orders.') + lastTxt;
+      $('mfPreview').disabled = $('mfLive').disabled = !!s.running;
+      if (last && last.summary) { $('mfLastWrap').style.display = ''; $('mfLastTitle').textContent = (last.subject || 'Last run') + (last.emailed ? '  (summary email: ' + last.emailed + ')' : ''); $('mfLast').textContent = last.summary; }
+      if (s.running && !mfPoll) mfPoll = setInterval(mfStatus, 3000);
+      if (!s.running && mfPoll) { clearInterval(mfPoll); mfPoll = null; $('mfRunResult').textContent = 'Finished.'; }
+    } catch (e) { $('mfText').textContent = 'Could not read the manifest run status: ' + e.message; }
+  }
+  $('mfToggle').onclick = () => { const f = $('mfForm'); f.style.display = f.style.display === 'none' ? '' : 'none'; };
+  $('mfSave').onclick = async () => {
+    const mode = $('mfMode').value, tm = ($('mfTime').value || '14:00').split(':').map(Number);
+    if (mode === 'live' && !confirm('Switch the daily manifest run to LIVE?\n\nFrom the next run it will manifest, invoice and email the stores for the next pickup day\'s orders without anyone watching.')) return;
+    $('mfResult').textContent = 'Saving…';
+    try { await post('/api/settings/manifest', { mode, hour: tm[0], minute: tm[1] || 0 }); $('mfResult').textContent = 'Saved.'; mfFilled = false; await mfStatus(); }
+    catch (e) { $('mfResult').textContent = 'Save failed: ' + e.message; }
+  };
+  async function mfRun(mode) {
+    const day = $('mfDay').value;
+    if (!day) { $('mfRunResult').textContent = 'Pick the pickup day first.'; return; }
+    if (mode === 'live' && !confirm('Run the manifest run LIVE now for the orders leaving ' + dayTxt(day) + '?\n\nIt will manifest, invoice and email the stores for every order that is ready. This cannot be undone from here.')) return;
+    $('mfRunResult').textContent = 'Starting…';
+    try { await post('/api/manifest/run', { mode, day, confirm: mode === 'live' }); $('mfRunResult').textContent = mode === 'live' ? 'Running…' : 'Checking the orders…'; await mfStatus(); }
+    catch (e) { $('mfRunResult').textContent = 'Could not start: ' + e.message; }
+  }
+  $('mfPreview').onclick = () => mfRun('preview');
+  $('mfLive').onclick = () => mfRun('live');
+  mfStatus();
 })();
 </script>

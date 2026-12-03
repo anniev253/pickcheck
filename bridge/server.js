@@ -45,6 +45,10 @@ function loadConfig() {
   }, c.erp || {});
   // Shortage notifications by email. Any SMTP mailbox works; simplest is a Gmail address with an "app password".
   out.notify = Object.assign({ enabled: false, host: 'smtp.gmail.com', port: 465, user: '', password: '', from: '', to: '' }, c.notify || {});
+  // Daily manifest run (Mon-Thu): manifest, invoice and email the next pickup day's orders through the Hub.
+  // mode: "preview" (default: emails what it WOULD do and files nothing), "live", or "off".
+  out.manifest = Object.assign({ mode: 'preview', hour: 14, minute: 0, departure: '08:00', arrival: '17:00', fallbackEmail: 'info@oleumlabs.com' }, c.manifest || {});
+  if (!/^(off|preview|live)$/.test(out.manifest.mode)) out.manifest.mode = 'preview';
   return out;
 }
 function saveConfigPatch(patch) {
@@ -477,7 +481,7 @@ const erp = (() => {
       headers: { apikey: c().mainAnonKey, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: c().email, password: c().password }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.access_token) throw new Error('ERP sign-in failed: ' + (j.error_description || j.msg || j.error || ('HTTP ' + r.status)));
-    main = { accessToken: j.access_token, refreshToken: j.refresh_token, exp: jwtExp(j.access_token), email: (j.user && j.user.email) || c().email };
+    main = { accessToken: j.access_token, refreshToken: j.refresh_token, exp: jwtExp(j.access_token), email: (j.user && j.user.email) || c().email, userId: (j.user && j.user.id) || '' };
     crm = null;
   }
   async function crmSession() {
@@ -640,6 +644,50 @@ const erp = (() => {
       return rec({ ok: true, status: 'released', message: 'ORD-' + no + ' released in Cultivera' });
     } catch (e) { return rec({ ok: false, status: 'error', message: 'ORD-' + no + ' not released: ' + e.message }); }
   }
+  // One call to the Hub's cultivera-gateway function as the saved Hub login, the same call the Hub's own buttons make.
+  // Returns the gateway's result; throws with the Hub's own wording (permission, switched-off action, Cultivera's refusal).
+  async function gateway(fn, body, o = {}) {
+    if (!c().enabled || !configured()) throw new Error('the Hub link is off');
+    const call = async () => {
+      const m = await mainSession();
+      return fetch(c().mainUrl + '/functions/v1/cultivera-gateway', { method: 'POST', signal: AbortSignal.timeout(o.timeout || 90000),
+        headers: { apikey: c().mainAnonKey, Authorization: 'Bearer ' + m.accessToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fn, body: body || {}, path: o.path == null ? undefined : String(o.path), query: o.query, confirm: !!o.confirm, idempotencyKey: o.idempotencyKey }) });
+    };
+    let r = await call();
+    if (r.status === 401) { main = null; r = await call(); }
+    const j = await r.json().catch(() => null);
+    if (!r.ok) {
+      if (j && j.alreadyApplied === true) return { alreadyApplied: true };
+      throw new Error(j && j.error ? j.error + (j.detail ? ' — ' + j.detail : '') : 'the Hub\'s Cultivera gateway answered HTTP ' + r.status);
+    }
+    if (j && j.ok === false) throw new Error(String(j.error || 'Cultivera call failed') + (j.detail ? ' — ' + j.detail : ''));
+    return j ? j.result : null;
+  }
+  // What the saved Hub login may do: its Hub role, and the Hub's server-side switches for the gated Cultivera actions.
+  // can(fn) -> null when allowed, else the reason in plain words. An action with no switch row is not gated.
+  async function access() {
+    const m = await mainSession();
+    const get = async q => {
+      const r = await fetch(c().mainUrl + '/rest/v1/' + q, { signal: AbortSignal.timeout(20000), headers: { apikey: c().mainAnonKey, Authorization: 'Bearer ' + m.accessToken } });
+      const j = await r.json().catch(() => null);
+      if (!r.ok) throw new Error('Hub ' + q.split('?')[0] + ': ' + (j && (j.message || j.error) || ('HTTP ' + r.status)));
+      return j || [];
+    };
+    const [emp, flags] = await Promise.all([get('employees?auth_uid=eq.' + encodeURIComponent(m.userId) + '&select=name,role,active'), get('cultivera_endpoint_flags?select=fn,enabled,roles')]);
+    const role = String((emp[0] && emp[0].role) || '').toLowerCase();
+    const byFn = new Map(flags.map(f => [f.fn, f]));
+    const can = fn => {
+      const f = byFn.get(fn);
+      if (!f) return null;
+      if (f.enabled !== true) return 'switched off in the Hub (cultivera_endpoint_flags: ' + fn + ')';
+      const roles = (Array.isArray(f.roles) ? f.roles : []).map(x => String(x).toLowerCase());
+      if (!role) return null;                                          // role not readable: let the Hub decide when the call is made
+      if (role !== 'admin' && !roles.includes(role)) return 'the Hub login ' + m.email + ' has the role "' + (role || 'none') + '", and this action needs ' + (roles.join(' or ') || 'admin');
+      return null;
+    };
+    return { email: m.email, role, can };
+  }
   async function test() {
     if (!configured()) throw httpError(400, 'Enter the ERP email and password first.');
     main = null; crm = null; mode = null;
@@ -652,7 +700,7 @@ const erp = (() => {
     return { enabled: !!c().enabled, configured: configured(), email: c().email || '', markOn: c().markOn, signedIn: !!(main && Date.now() < main.exp), crmEmail: crm ? crm.email : (mode === 'local' && main ? main.email : null), canWrite: mode === 'local' ? true : (crm ? crm.matched : null), tables: mode, last };
   }
   function reset() { main = null; crm = null; mode = null; }
-  return { markPicked, readDelivery, readRecent, test, status, reset, configured, where: target, leaving, markPickedUp, releaseOrder };
+  return { markPicked, readDelivery, readRecent, test, status, reset, configured, where: target, leaving, markPickedUp, releaseOrder, gateway, access };
 })();
 
 // ---------------------------------------------------------------- email (minimal SMTP client, no dependencies)
@@ -789,6 +837,348 @@ function openShortages(days = 14) {
   }
   return [...state.values()].filter(s => !s.resolved).sort((a, b) => b.at.localeCompare(a.at));
 }
+
+// One email listing every open shortage on the named orders (the manifest run skips those orders). Orders with nothing
+// open are ignored. Returns { sent, message, orders, shortages }.
+async function remindShortages(orderNos, reason) {
+  const want = new Set((Array.isArray(orderNos) ? orderNos : []).map(x => String(x).replace(/\D/g, '')).filter(Boolean));
+  const open = openShortages(30).filter(x => want.has(String(x.orderNo)));
+  if (!open.length) return { sent: false, message: 'nothing open on those orders', orders: [], shortages: [] };
+  const nos = [...new Set(open.map(x => x.orderNo))];
+  const r = await notify.send('Not manifested: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (unresolved shortage)',
+    [clip(reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
+      ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
+      'To clear one: correct the quantity on the order (the gun picks it up on Refresh), have the picker find the units and finish the line, or press Resolve on the Shortages panel of the reports page. Then manifest the order.', '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
+  return { sent: !!r.ok, message: r.message, orders: nos, shortages: open };
+}
+
+// ---------------------------------------------------------------- daily manifest run (Mon-Thu, through the Hub)
+// Manifests, invoices and emails the orders leaving on the next pickup day: tomorrow, or the coming Monday when it runs on
+// a Thursday (nothing leaves on Friday). Every Cultivera write goes through the Hub's cultivera-gateway as the saved Hub
+// login: the same calls the Hub's Manifest, Generate Invoice and Email Invoice buttons send. It never cancels, releases,
+// shorts or reschedules anything.
+//   - An order with an unresolved gun shortage is skipped, and its shortages are emailed again (one email).
+//   - Sample orders are treated like any other order.
+//   - A blank or invalid CCRS destination email is filled with manifest.fallbackEmail before manifesting.
+//   - manifest.mode "preview" does every check, files nothing, and emails what it would have done.
+const manifestRun = (() => {
+  const FILE = path.join(DATA_DIR, 'manifest-runs.json');
+  const c = () => cfg.manifest;
+  const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const t = v => String(v == null ? '' : v).trim();
+  const norm = v => String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const wordsOf = v => String(v == null ? '' : v).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const rowsOf = r => Array.isArray(r) ? r : (r && Array.isArray(r.Data) ? r.Data : []);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const dayLabel = day => new Date(day + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  let busy = null;       // { id, day, mode, trigger, startedAt, step }
+
+  const load = () => { try { const s = JSON.parse(fs.readFileSync(FILE, 'utf8')); return { runs: s.runs || [], orders: s.orders || {}, armed: s.armed || '', noticed: s.noticed || {} }; } catch (e) { return { runs: [], orders: {}, armed: '', noticed: {} }; } };
+  const save = s => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(s, null, 1)); } catch (e) { log('Manifest run: could not save its record: ' + e.message); } };
+  const markOrder = (no, patch) => { const s = load(); s.orders[no] = Object.assign({}, s.orders[no], patch); save(s); };
+  const saveRun = run => { const s = load(); const i = s.runs.findIndex(r => r.id === run.id); if (i >= 0) s.runs[i] = run; else s.runs.push(run); s.runs = s.runs.slice(-40);
+    const cut = Date.now() - 60 * 86400000; for (const k of Object.keys(s.orders)) if (Date.parse(s.orders[k].at || 0) < cut) delete s.orders[k]; save(s); };
+
+  // Mon/Tue/Wed -> tomorrow; Thursday -> the coming Monday; Fri/Sat/Sun -> no run.
+  function targetDay(now = new Date()) {
+    const dow = now.getDay();
+    if (dow === 0 || dow >= 5) return null;
+    return localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + (dow === 4 ? 4 : 1), 12).getTime());
+  }
+
+  // The card's driver and vehicle text -> Cultivera ids, the way the Hub's Manifest form picks them from its lists.
+  function transport(o, lists) {
+    const d = norm(o.driver);
+    let drivers = lists.drivers.filter(x => norm(x.Name) === d), agents = [];
+    if (!drivers.length) agents = lists.agents.filter(a => { const n = norm(a.TradeName || a.Name); return n && (n === d || (d.length >= 5 && n.length >= 5 && (n.includes(d) || d.includes(n)))); });
+    if (!drivers.length && !agents.length) { const w = wordsOf(o.driver); drivers = lists.drivers.filter(x => { const nw = wordsOf(x.Name); return w.length && w.every(k => nw.includes(k)); }); }
+    if (agents.length > 1) return { error: 'the driver "' + o.driver + '" matches more than one third-party agent in Cultivera (' + agents.map(a => t(a.TradeName || a.Name)).join(', ') + ')' };
+    if (agents.length === 1) return { type: '3', agentId: agents[0].Id, label: 'third-party agent ' + t(agents[0].TradeName || agents[0].Name) };
+    if (!drivers.length) return { error: 'the driver "' + o.driver + '" is not an active driver or delivery agent in Cultivera' };
+    if (drivers.length > 1) return { error: 'the driver "' + o.driver + '" matches more than one Cultivera driver (' + drivers.map(x => t(x.Name)).join(', ') + ')' };
+    if (!o.vehicle) return { error: 'in-house driver ' + o.driver + ' has no vehicle on the delivery' };
+    const vt = norm(o.vehicle), first = norm(String(o.vehicle).split(/[·|,]/)[0]);
+    let vehicles = lists.vehicles.filter(v => { const p = norm(v.PlateNo); return p.length >= 4 && vt.includes(p); });
+    if (!vehicles.length) vehicles = lists.vehicles.filter(v => { const n = norm(v.Nickname); return n.length >= 3 && (n === vt || n === first); });
+    if (!vehicles.length) return { error: 'the vehicle "' + o.vehicle + '" is not an active vehicle in Cultivera' };
+    if (vehicles.length > 1) return { error: 'the vehicle "' + o.vehicle + '" matches more than one Cultivera vehicle' };
+    return { type: '1', driverId: drivers[0].Id, vehicleId: vehicles[0].Id, label: 'our driver ' + t(drivers[0].Name) + ', vehicle ' + (t(vehicles[0].Nickname) || t(vehicles[0].PlateNo)) + (t(vehicles[0].PlateNo) ? ' (' + t(vehicles[0].PlateNo) + ')' : '') };
+  }
+
+  // Read-only checks on one order that is about to be manifested: Cultivera's own "can manifest" flag, a route already
+  // saved on the order, and the CCRS contact details Cultivera insists on. Returns a reason to skip, or null.
+  async function prepare(o) {
+    const di = await erp.gateway('fulfillmentDeliveryInfo', {}, { path: o.id });
+    const info = (di && di.Info) || di || {};
+    if (info.ClientId != null) o.clientId = info.ClientId;
+    if (di && di.CanManifest === false) return 'Cultivera does not allow this order to be manifested yet';
+    if (t(info.Route)) { o.route = t(info.Route); o.routeSaved = true; }
+    if (info.IsNonCannabis) return null;
+    const cc = (await erp.gateway('ccrsOrderCcrsInfo', {}, { path: o.id })) || {};
+    if (!t(cc.OriginLicenseePhone) || !EMAIL.test(t(cc.OriginLicenseeEmailAddress))) return 'our own licence phone or email is missing on the order\'s CCRS information (fix it on Cultivera\'s Manifest Information page)';
+    const model = { DestinationClientId: cc.DestinationClientId, OriginLocationId: cc.OriginLocationId, OriginLicenseePhone: cc.OriginLicenseePhone, OriginLicenseeEmailAddress: cc.OriginLicenseeEmailAddress,
+      DestinationLicenseePhone: t(cc.DestinationLicenseePhone), DestinationLicenseeEmailAddress: t(cc.DestinationLicenseeEmailAddress) };
+    const notes = [], gaps = [];
+    if (!EMAIL.test(model.DestinationLicenseeEmailAddress)) {
+      gaps.push('the CCRS store email is ' + (model.DestinationLicenseeEmailAddress ? 'not a valid address' : 'blank'));
+      notes.push('CCRS store email was ' + (model.DestinationLicenseeEmailAddress ? '"' + model.DestinationLicenseeEmailAddress + '" (not a valid address)' : 'blank') + ': ' + c().fallbackEmail + ' entered');
+      model.DestinationLicenseeEmailAddress = c().fallbackEmail;
+    }
+    if (!model.DestinationLicenseePhone) {
+      const withPhone = (Array.isArray(cc.DestinationContacts) ? cc.DestinationContacts : []).find(x => t(x.Phone));
+      if (!withPhone) return 'the store has no phone number on its CCRS information and none on its contacts (add one on Cultivera\'s Manifest Information page)';
+      model.DestinationLicenseePhone = t(withPhone.Phone); gaps.push('the CCRS store phone is blank');
+      notes.push('CCRS store phone was blank: ' + model.DestinationLicenseePhone + ' entered from the store contact' + (t(withPhone.ContactName) ? ' ' + t(withPhone.ContactName) : ''));
+    }
+    if (notes.length) o.ccrsFill = { model, notes, gaps };
+    return null;
+  }
+
+  // What the run would do for one pickup day. Reads only.
+  async function plan(day, now = Date.now()) {
+    const list = await erp.leaving(day);
+    const open = openShortages(30), st = load();
+    const orders = list.map(o => ({ orderNo: String(o.orderNo), store: o.store || '', city: o.city || '', units: o.units || 0, driver: t(o.driver), vehicle: t(o.vehicle), delivers: String(o.deliveryDate || '').slice(0, 10), picked: o.pick || 'none' }));
+    await pool(orders, 5, async o => {
+      try {
+        const cult = await getOrder(o.orderNo, true);
+        Object.assign(o, { id: cult.id, status: cult.released ? 'Released' : t(cult.status), cancelled: !!cult.cancelled, released: !!cult.released });
+        if (!o.store) o.store = cult.customer || '';
+        const samples = cult.lines.filter(l => l.sample).length;
+        o.sample = !samples ? '' : samples === cult.lines.length ? 'sample order' : samples + ' sample line(s) of ' + cult.lines.length;
+      } catch (e) { o.cultError = e.message; }
+    });
+    const blockers = [];
+    let acc = null;
+    try { acc = await erp.access(); } catch (e) { blockers.push('Could not read what the Hub login is allowed to do (' + e.message + '); the run will try anyway.'); }
+    const noManifest = acc && acc.can('fulfillmentSaveAndManifestOrder'), noCcrs = acc && acc.can('ccrsUpdateCcrsInfo');
+    for (const o of orders) {
+      const skip = (why, extra) => Object.assign(o, { action: 'skip', reason: why, steps: [] }, extra);
+      o.shortages = open.filter(x => String(x.orderNo) === o.orderNo).map(x => x.product + ': found ' + x.found + ' of ' + x.ordered);
+      if (o.cultError) { skip('could not read the order from Cultivera (' + o.cultError + ')'); continue; }
+      if (o.cancelled) { skip('cancelled in Cultivera'); continue; }
+      if (o.released) { skip('already released'); continue; }
+      const rec = st.orders[o.orderNo] || {};
+      let steps;
+      if (o.status === 'Sublotted') steps = ['manifest', 'invoice', 'email'];
+      else if (o.status === 'Manifested' || o.status === 'Quarantined') steps = ['invoice', 'email'];
+      else if (o.status === 'Invoiced') { if (rec.invoicedAt && !rec.emailedAt) steps = ['email']; else { skip(rec.emailedAt ? 'already invoiced and emailed by an earlier run' : 'already invoiced by hand (the run did not email it)'); continue; } }
+      else { skip('Cultivera status is ' + (o.status || 'unknown') + ': an order has to be Sublotted before it can be manifested'); continue; }
+      if (o.shortages.length) { skip('unresolved shortage', { shortageBlocked: true }); continue; }
+      if (steps.includes('manifest')) {
+        if (!o.driver || /needs driver/i.test(o.driver)) { skip('no driver on the delivery'); continue; }
+        if (!o.delivers) { skip('no delivery date on the delivery'); continue; }
+        if (o.delivers < day) { skip('the delivery date ' + o.delivers + ' is before the pickup day'); continue; }
+        o.departure = day + 'T' + c().departure + ':00'; o.arrival = o.delivers + 'T' + c().arrival + ':00';
+        if (!(Date.parse(o.departure) > now)) { skip('the pickup time ' + o.departure.replace('T', ' ').slice(0, 16) + ' has already passed (Cultivera needs a departure in the future)'); continue; }
+        if (Date.parse(o.arrival) < Date.parse(o.departure)) { skip('the arrival time would be before the departure'); continue; }
+        o.route = 'Oleum Labs to ' + (o.store || 'the store') + (o.city ? ', ' + o.city : '') + ' by the most direct route';
+      }
+      o.steps = steps; o.action = steps.join(', ');
+    }
+    // Driver / vehicle / agent ids and the CCRS check, only for the orders that would be manifested.
+    const toManifest = orders.filter(o => o.steps && o.steps.includes('manifest'));
+    if (toManifest.length) {
+      let lists = null, listsError = '';
+      try {
+        const [d, v, a] = await Promise.all([erp.gateway('fulfillmentGetDrivers', { SearchKey: '' }), erp.gateway('fulfillmentGetVehicles', { SearchKey: '' }), erp.gateway('fulfillmentGetAllThirdPartyDeliveryAgents', {})]);
+        lists = { drivers: rowsOf(d).filter(x => x.IsActive === true), vehicles: rowsOf(v).filter(x => x.IsActive === true), agents: rowsOf(a).filter(x => x.HideForFulfillment !== true) };
+      } catch (e) { listsError = e.message; }
+      await pool(toManifest, 4, async o => {
+        const skip = why => { Object.assign(o, { action: 'skip', reason: why, steps: [] }); for (const k of ['departure', 'arrival', 'route', 'transport', 'ccrsFill']) delete o[k]; };
+        if (!lists) return skip('could not read the Cultivera driver and vehicle lists through the Hub (' + listsError + ')');
+        const tr = transport(o, lists);
+        if (tr.error) return skip(tr.error);
+        o.transport = tr;
+        try { const why = await prepare(o); if (why) return skip(why); } catch (e) { return skip('could not read the order\'s delivery and CCRS information through the Hub (' + e.message + ')'); }
+        if (noManifest) return skip('manifesting is not allowed: ' + noManifest);
+        if (o.ccrsFill && noCcrs) return skip(o.ccrsFill.gaps.join(' and ') + ', and it cannot be filled in from here: saving CCRS contact details is ' + noCcrs);
+      });
+      if (noManifest) blockers.push('Manifesting is not allowed: ' + noManifest + '.');
+      if (noCcrs) blockers.push('A blank CCRS store contact cannot be filled in: saving CCRS contact details is ' + noCcrs + '. Until that is turned on, an order with a blank CCRS contact is skipped.');
+    }
+    return { day, hubLogin: acc ? acc.email + ' (' + (acc.role || 'no role') + ')' : '', blockers, orders };
+  }
+
+  // The live steps for one planned order. Returns { ok, done: [..], error }.
+  async function runOrder(o, runId) {
+    const done = [], key = step => 'bridge-run-' + runId + '-' + o.orderNo + '-' + step;
+    const applied = r => (r && r.alreadyApplied === true ? ' (the Hub says it was already applied)' : '');
+    const pickList = async () => (await erp.gateway('fulfillmentOrderPickList', {}, { path: o.id })) || {};
+    const statusOf = pl => (pl.Released ? 'Released' : t(pl.Status));
+    const until = async (ok, tries) => { let pl = await pickList(); for (let i = 1; i < tries && !ok(pl); i++) { await sleep(5000); pl = await pickList(); } return pl; };
+    try {
+      if (o.steps.includes('manifest')) {
+        if (o.ccrsFill) {
+          const r = await erp.gateway('ccrsUpdateCcrsInfo', o.ccrsFill.model, { confirm: true, idempotencyKey: key('ccrs') });
+          done.push(...o.ccrsFill.notes.map(n => n + applied(r)));
+        }
+        const tr = o.transport;
+        const r = await erp.gateway('fulfillmentSaveAndManifestOrder', { Attested: false, ISForExtraction: false, DepartureTime: o.departure, ArrivalTime: o.arrival, Route: o.route, UtcOffsetInMinutes: -new Date().getTimezoneOffset(),
+          DeliveryType: tr.type, PickupDriverId: null, PickupVehicleId: null, DeliveryDriverId: tr.type === '1' ? tr.driverId : null, DeliveryVehicleId: tr.type === '1' ? tr.vehicleId : null, ThirdPartyDeliveryAgentId: tr.type === '3' ? tr.agentId : null },
+          { path: o.id, confirm: true, idempotencyKey: key('manifest') });
+        markOrder(o.orderNo, { at: new Date().toISOString(), manifestedAt: new Date().toISOString() });
+        done.push('manifested (' + tr.label + ')' + applied(r));
+        cache.delete(o.orderNo);
+      }
+      let pl = await until(p => /^(Manifested|Quarantined|Invoiced)$/.test(statusOf(p)), o.steps.includes('manifest') ? 7 : 1);
+      if (statusOf(pl) === 'Manifested' && (o.steps.includes('manifest') || pl.CanQuarantine === true)) {
+        await erp.gateway('fulfillmentStartQuarantine', { id: Number(o.id) }, { path: o.id, idempotencyKey: key('quarantine') });
+        done.push('quarantine started');
+        pl = await pickList();
+      }
+      if (o.steps.includes('invoice')) {
+        const st = statusOf(pl);
+        if (st !== 'Invoiced') {
+          if (!/^(Manifested|Quarantined)$/.test(st)) throw new Error('Cultivera shows the order as "' + (st || 'unknown') + '", so it cannot be invoiced');
+          const r = await erp.gateway('fulfillmentInvoiceOrder', { id: String(o.id) }, { path: o.id, idempotencyKey: key('invoice') });
+          done.push('invoiced' + applied(r));
+        }
+        markOrder(o.orderNo, { at: new Date().toISOString(), invoicedAt: new Date().toISOString() });
+        cache.delete(o.orderNo);
+        pl = await until(p => statusOf(p) === 'Invoiced' && p.HasInvoiceDocument !== false, 13);
+        if (statusOf(pl) !== 'Invoiced') throw new Error('the invoice was requested but Cultivera still shows the order as "' + statusOf(pl) + '"; the invoice email was not sent');
+        if (pl.HasInvoiceDocument === false) throw new Error('the order is invoiced but Cultivera has not finished the invoice document; the invoice email was not sent (the next run sends it)');
+      } else if (statusOf(pl) !== 'Invoiced') throw new Error('Cultivera shows the order as "' + statusOf(pl) + '", not Invoiced, so the invoice email was not sent');
+      const clientId = o.clientId != null ? o.clientId : pl.ClientId;
+      if (clientId == null) throw new Error('could not find the store\'s contact list, so the invoice email was not sent');
+      const seen = new Set(), contacts = [];
+      for (const x of rowsOf(await erp.gateway('clientsGetClientContacts1', {}, { path: clientId }))) {
+        const email = t(x.Email); if (!EMAIL.test(email) || seen.has(email.toLowerCase())) continue;
+        seen.add(email.toLowerCase()); contacts.push({ Name: t(x.Name) || [t(x.FirstName), t(x.LastName)].filter(Boolean).join(' ') || 'Contact', Email: email });
+      }
+      const r = await erp.gateway('fulfillmentEmailInvoice', { OrderId: String(o.id), ClientContactEmails: contacts, OtherEmails: contacts.length ? '' : c().fallbackEmail, Message: '', IncludeManifest: true,
+        InvoiceMessage: pl.HasInvoiceDocument === true ? '' : t(pl.InvoiceMessage), IncludeCOA: true, IncludeWCIAJsonLink: true }, { confirm: true, idempotencyKey: key('email') });
+      markOrder(o.orderNo, { at: new Date().toISOString(), emailedAt: new Date().toISOString() });
+      done.push('invoice, manifest and COA emailed to ' + (contacts.length ? contacts.map(x => x.Email).join(', ') : c().fallbackEmail + ' (the store has no contact email)') + applied(r));
+      return { ok: true, done };
+    } catch (e) { return { ok: false, done, error: e.message }; }
+  }
+
+  function summaryText(run) {
+    const line = o => 'ORD-' + o.orderNo + '  ' + (o.store || '') + (o.city ? ' (' + o.city + ')' : '') + (o.sample ? '  [' + o.sample + ']' : '');
+    const did = run.orders.filter(o => o.result && o.result.ok), failed = run.orders.filter(o => o.result && !o.result.ok);
+    const todo = run.orders.filter(o => o.action !== 'skip'), skipped = run.orders.filter(o => o.action === 'skip');
+    const out = [];
+    if (run.mode === 'preview') out.push('PREVIEW ONLY. Nothing was manifested, invoiced or emailed to a store. This is what the run would do for the orders leaving ' + dayLabel(run.day) + '.', '');
+    else out.push('Orders leaving ' + dayLabel(run.day) + '.', '');
+    if (run.late) out.push('This run started late (' + run.late + '): the warehouse PC or the bridge was not running at the usual time.', '');
+    if (run.error) out.push('THE RUN STOPPED: ' + run.error, '');
+    for (const b of run.blockers || []) out.push('ATTENTION: ' + b, '');
+    if (!run.orders.length && !run.error) out.push('No orders are on the Hub calendar for that day.');
+    if (run.mode === 'preview' && todo.length) {
+      out.push('WOULD DO (' + todo.length + ')');
+      for (const o of todo) {
+        out.push(line(o), '   ' + o.action + (o.status ? '   (now ' + o.status + ')' : ''));
+        if (o.transport) out.push('   ' + o.transport.label + '; leaves ' + o.departure.replace('T', ' ').slice(0, 16) + ', arrives ' + o.arrival.replace('T', ' ').slice(0, 16), '   route: ' + o.route + (o.routeSaved ? '  (already saved on the order)' : ''));
+        if (o.ccrsFill) for (const n of o.ccrsFill.notes) out.push('   ' + n.replace(/ entered/, ' would be entered'));
+      }
+      out.push('');
+    }
+    if (did.length) { out.push('DONE (' + did.length + ')'); for (const o of did) out.push(line(o), ...o.result.done.map(d => '   ' + d)); out.push(''); }
+    if (failed.length) { out.push('FAILED (' + failed.length + '): finish these by hand in the Hub'); for (const o of failed) out.push(line(o), ...o.result.done.map(d => '   done: ' + d), '   STOPPED: ' + o.result.error); out.push(''); }
+    const notReached = run.mode === 'live' ? todo.filter(o => !o.result) : [];
+    if (notReached.length) { out.push('NOT REACHED (' + notReached.length + '): the run stopped before these'); for (const o of notReached) out.push(line(o), '   was going to: ' + o.action); out.push(''); }
+    if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : '')); out.push(''); }
+    if (run.reminder) out.push('Shortage reminder: ' + run.reminder, '');
+    out.push('Hub login used: ' + (run.hubLogin || cfg.erp.email || 'unknown') + '. Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
+    return out.join('\n');
+  }
+
+  // One whole run. opts: { day, mode: 'preview'|'live', trigger: 'schedule'|'manual', late, email }
+  async function run(opts = {}) {
+    if (busy) throw httpError(409, 'A manifest run is already in progress (started ' + new Date(busy.startedAt).toLocaleTimeString() + ').');
+    const mode = opts.mode === 'live' ? 'live' : 'preview';
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(opts.day || '') ? opts.day : targetDay();
+    if (!day) throw httpError(400, 'There is no manifest run on Friday, Saturday or Sunday. Give a pickup day to run one anyway.');
+    if (!cfg.erp.enabled || !erp.configured()) throw httpError(400, 'The Hub link is off. Turn it on at /admin first.');
+    const id = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+    const rec = { id, day, mode, trigger: opts.trigger || 'manual', ranOn: localDay(Date.now()), startedAt: new Date().toISOString(), status: 'running', late: opts.late || '', orders: [], blockers: [] };
+    busy = { id, day, mode, trigger: rec.trigger, startedAt: rec.startedAt, step: 'reading the Hub calendar' };
+    saveRun(rec);
+    log('Manifest run (' + mode + ', ' + rec.trigger + ') for ' + day + ' started');
+    try {
+      const p = await plan(day);
+      rec.orders = p.orders; rec.blockers = p.blockers; rec.hubLogin = p.hubLogin;
+      if (mode === 'live') {
+        for (const o of rec.orders.filter(x => x.action !== 'skip')) {          // one order at a time, like the office does
+          busy.step = 'ORD-' + o.orderNo + ': ' + o.action;
+          lastEventAt = Date.now();                                              // keeps the self-updater from restarting mid-run
+          o.result = await runOrder(o, id);
+          const msg = 'ORD-' + o.orderNo + (o.result.ok ? ': ' + o.result.done.join('; ') : ' STOPPED: ' + o.result.error + (o.result.done.length ? ' (after: ' + o.result.done.join('; ') + ')' : ''));
+          log('Manifest run: ' + msg);
+          try { appendEvents([{ ts: Date.now(), picker: 'bridge', orderNo: o.orderNo, customer: o.store, event: o.result.ok ? 'manifest_done' : 'manifest_failed', product: '', lot: '', before: 0, after: 0, target: 0, detail: clip(msg, 900) }]); } catch (e) {}
+          saveRun(rec);
+        }
+        const blocked = rec.orders.filter(o => o.shortageBlocked).map(o => o.orderNo);
+        if (blocked.length) { busy.step = 'emailing the open shortages'; const r = await remindShortages(blocked, 'These orders were NOT manifested by the scheduled manifest run because a shortage reported from the gun is still open.'); rec.reminder = r.sent ? 'emailed again for ' + r.orders.map(n => 'ORD-' + n).join(', ') : 'NOT sent (' + r.message + ')'; }
+      }
+      rec.status = 'finished';
+    } catch (e) { rec.status = 'error'; rec.error = e.message; log('Manifest run stopped: ' + e.message); }
+    rec.finishedAt = new Date().toISOString();
+    const n = { done: rec.orders.filter(o => o.result && o.result.ok).length, failed: rec.orders.filter(o => o.result && !o.result.ok).length, todo: rec.orders.filter(o => o.action !== 'skip').length, skipped: rec.orders.filter(o => o.action === 'skip').length };
+    rec.counts = n;
+    rec.summary = summaryText(rec);                                        // also shown on the admin page
+    if (opts.email !== false) {
+      const subject = rec.error ? 'Manifest run for ' + dayLabel(day) + ' STOPPED: ' + clip(rec.error, 120)
+        : mode === 'preview' ? 'Manifest run PREVIEW for ' + dayLabel(day) + ': would do ' + n.todo + ', skip ' + n.skipped + ' (nothing was filed)'
+        : 'Manifest run for ' + dayLabel(day) + ': ' + n.done + ' done, ' + n.failed + ' failed, ' + n.skipped + ' skipped';
+      rec.subject = subject;
+      const r = await notify.send(subject, rec.summary);
+      rec.emailed = r.ok ? 'sent' : 'not sent: ' + r.message;
+    }
+    saveRun(rec);
+    busy = null;
+    log('Manifest run for ' + day + ' ' + rec.status + ': ' + n.done + ' done, ' + n.failed + ' failed, ' + n.skipped + ' skipped' + (mode === 'preview' ? ' (preview: ' + n.todo + ' would be done)' : ''));
+    return rec;
+  }
+
+  // Timer: Mon-Thu at manifest.hour:minute, once per day. If the bridge was not running at that time it runs as soon as
+  // it is back the same day, and says so; a day it missed entirely is reported by email the next time it starts.
+  function tick() {
+    try {
+      const m = c(); if (busy) return;
+      const now = new Date(), today = localDay(now.getTime()), dow = now.getDay();
+      const s = load();
+      // While it is switched off (or the Hub link is off) no day counts as missed.
+      if (m.mode === 'off' || !cfg.erp.enabled || !erp.configured()) { if (s.armed !== today) { s.armed = today; save(s); } return; }
+      if (!s.armed) { s.armed = today; save(s); }
+      const ranOn = d => s.runs.some(r => r.trigger === 'schedule' && r.ranOn === d);
+      // a run day that went by with no run at all (PC off all afternoon)
+      for (let back = 1; back <= 4; back++) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back, 12), ds = localDay(d.getTime());
+        if (d.getDay() < 1 || d.getDay() > 4) continue;
+        if (ds > s.armed && !ranOn(ds) && !s.noticed[ds]) {
+          s.noticed[ds] = new Date().toISOString(); save(s);
+          notify.send('Manifest run MISSED on ' + dayLabel(ds), 'The daily manifest run did not happen on ' + dayLabel(ds) + ': the warehouse PC or the bridge was not running that afternoon.\n\nThe orders that were due to leave on the next pickup day were not manifested, invoiced or emailed by the run. Check them in the Hub.\n\n— Oleum Orders (Pick Check bridge)').catch(() => {});
+        }
+        break;                                                       // only the most recent run day
+      }
+      if (dow < 1 || dow > 4 || ranOn(today)) return;
+      const due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(m.hour) || 0, Number(m.minute) || 0);
+      if (now < due) return;
+      const lateMin = Math.round((now - due) / 60000);
+      run({ mode: m.mode, trigger: 'schedule', late: lateMin >= 10 ? (lateMin >= 60 ? Math.floor(lateMin / 60) + ' h ' + (lateMin % 60) + ' min' : lateMin + ' minutes') + ' after the usual ' + due.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '' }).catch(e => log('Manifest run: ' + e.message));
+    } catch (e) { log('Manifest run timer: ' + e.message); }
+  }
+  // A run that was cut off by a restart: say so once.
+  function recover() {
+    const s = load(); const cut = s.runs.filter(r => r.status === 'running');
+    if (!cut.length) return;
+    for (const r of cut) r.status = 'interrupted';
+    save(s);
+    const r = cut[cut.length - 1];
+    notify.send('Manifest run for ' + dayLabel(r.day) + ' was INTERRUPTED', 'The ' + r.mode + ' manifest run that started ' + new Date(r.startedAt).toLocaleString() + ' was cut off because the bridge restarted.\n\n' + (r.mode === 'live' ? 'Some orders may be manifested or invoiced without the invoice email. Check the orders leaving ' + dayLabel(r.day) + ' in the Hub, or press "Run now" on the admin page: it picks up where each order stands.' : 'It was a preview, so nothing was filed.') + '\n\n— Oleum Orders (Pick Check bridge)').catch(() => {});
+  }
+  function status() {
+    const m = c(), s = load(), now = new Date();
+    return { mode: m.mode, hour: Number(m.hour) || 0, minute: Number(m.minute) || 0, fallbackEmail: m.fallbackEmail, targetDay: targetDay(now), running: busy,
+      hubReady: !!(cfg.erp.enabled && erp.configured()), emailReady: !!(cfg.notify.enabled && cfg.notify.to),
+      runs: s.runs.slice(-6).reverse().map((r, i) => ({ id: r.id, day: r.day, mode: r.mode, trigger: r.trigger, startedAt: r.startedAt, finishedAt: r.finishedAt || null, status: r.status, error: r.error || '', counts: r.counts || null, emailed: r.emailed || '', subject: r.subject || '',
+        summary: i === 0 ? (r.summary || '') : undefined })) };
+  }
+  return { run, plan, tick, recover, status, targetDay, running: () => !!busy };
+})();
 
 // ---------------------------------------------------------------- self-update from GitHub
 // The code lives in a GitHub repo (config "updates.repo", e.g. "oleumlabs/pickcheck"). "Update now" downloads the latest
@@ -964,15 +1354,33 @@ const server = http.createServer(async (req, res) => {
       // ONE email listing every open shortage on the orders it names. Orders with nothing open are ignored.
       if (req.method === 'POST' && p === '/api/shortages/remind') {
         const body = await readBody(req);
-        const want = new Set((Array.isArray(body.orders) ? body.orders : []).map(x => String(x).replace(/\D/g, '')).filter(Boolean));
-        const open = openShortages(Number(body.days) || 30).filter(x => want.has(String(x.orderNo)));
-        if (!open.length) return send(res, 200, { ok: true, sent: false, shortages: [] });
-        const nos = [...new Set(open.map(x => x.orderNo))];
-        const r = await notify.send('Not manifested: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (unresolved shortage)',
-          [clip(body.reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
-            ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
-            'To clear one: correct the quantity on the order (the gun picks it up on Refresh), have the picker find the units and finish the line, or press Resolve on the Shortages panel of the reports page. Then manifest the order.', '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
-        return send(res, 200, { ok: !!r.ok, sent: !!r.ok, message: r.message, orders: nos, shortages: open });
+        const r = await remindShortages(body.orders, body.reason);
+        if (!r.shortages.length) return send(res, 200, { ok: true, sent: false, shortages: [] });
+        return send(res, 200, { ok: r.sent, sent: r.sent, message: r.message, orders: r.orders, shortages: r.shortages });
+      }
+      // Daily manifest run (Mon-Thu through the Hub): status, settings, and "run now". A run answers at once and carries
+      // on in the background (it can take minutes); the admin page follows it through /api/manifest/status.
+      if (p === '/api/manifest/status') return send(res, 200, manifestRun.status());
+      if (req.method === 'POST' && p === '/api/settings/manifest') {
+        const body = await readBody(req);
+        const patch = { manifest: {} };
+        if (/^(off|preview|live)$/.test(body.mode || '')) patch.manifest.mode = body.mode;
+        if (Number.isInteger(body.hour) && body.hour >= 0 && body.hour <= 23) patch.manifest.hour = body.hour;
+        if (Number.isInteger(body.minute) && body.minute >= 0 && body.minute <= 59) patch.manifest.minute = body.minute;
+        saveConfigPatch(patch); Object.assign(cfg.manifest, patch.manifest);
+        log('Manifest run settings saved (mode ' + cfg.manifest.mode + ', ' + cfg.manifest.hour + ':' + pad(cfg.manifest.minute) + ')');
+        return send(res, 200, manifestRun.status());
+      }
+      if (req.method === 'POST' && p === '/api/manifest/run') {
+        const body = await readBody(req);
+        const mode = body.mode === 'live' ? 'live' : 'preview';
+        if (mode === 'live' && body.confirm !== true) return send(res, 400, { error: 'A live run needs "confirm": true.' });
+        if (manifestRun.running()) return send(res, 409, { error: 'A manifest run is already in progress.' });
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(body.day || '') ? body.day : manifestRun.targetDay();
+        if (!day) return send(res, 400, { error: 'There is no manifest run on Friday, Saturday or Sunday. Pick the pickup day to run one anyway.' });
+        if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on above first.' });
+        manifestRun.run({ day, mode, trigger: 'manual' }).catch(e => log('Manifest run: ' + e.message));
+        return send(res, 200, { ok: true, started: true, day, mode });
       }
       if (req.method === 'POST' && p === '/api/shortages/resolve') {                 // office clears a shortage from the reports page
         const body = await readBody(req);
@@ -1137,6 +1545,9 @@ server.listen(cfg.port, '::', async () => {
   setTimeout(warmLots, 3000);
   setInterval(warmLots, 4 * 60 * 1000);
   setTimeout(() => erpCatchUp().catch(e => log('ERP catch-up: ' + e.message)), 45000);
+  // Daily manifest run: Mon-Thu at manifest.hour:minute (default 2:00 pm). "preview" mode files nothing.
+  log('Manifest run: ' + (cfg.manifest.mode === 'off' ? 'off' : cfg.manifest.mode + ' mode, Mon-Thu at ' + cfg.manifest.hour + ':' + pad(cfg.manifest.minute)));
+  setTimeout(() => { manifestRun.recover(); manifestRun.tick(); setInterval(manifestRun.tick, 30000); }, 60000);
   // Unattended updates. "idle": check GitHub every 10 minutes and install a pending update once the gun has been idle
   // for updates.idleMinutes. "hour": only during updates.autoHour. "manual": never (reports page only).
   if (cfg.updates.repo) {
@@ -1146,6 +1557,7 @@ server.listen(cfg.port, '::', async () => {
     if (u.auto !== 'manual') setInterval(async () => {
       try {
         if (u.auto === 'hour' && new Date().getHours() !== u.autoHour) return;
+        if (manifestRun.running()) return;                               // never restart in the middle of a manifest run
         if (Date.now() - Math.max(lastEventAt, Date.parse(STARTED_AT)) < u.idleMinutes * 60 * 1000) return;   // gun busy, or just restarted
         const s = await updateStatus();
         if (s.updateAvailable) { await applyUpdate('automatic'); restartSoon(); }
