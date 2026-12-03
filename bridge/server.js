@@ -1000,15 +1000,18 @@ const manifestRun = (() => {
     return { day, hubLogin: acc ? acc.email + ' (' + (acc.role || 'no role') + ')' : '', blockers, orders };
   }
 
-  // The live steps for one planned order. Returns { ok, done: [..], error }.
-  async function runOrder(o, runId) {
-    const done = [], key = step => 'bridge-run-' + runId + '-' + o.orderNo + '-' + step;
+  // The live steps for one planned order, in two phases, the way the office does a batch: 'manifest' for every order first,
+  // then 'finish' (invoice + email). Cultivera does not offer Invoice until the CCRS manifest report has gone through,
+  // usually within a minute, so invoicing straight after manifesting would be refused. Fills o.result { ok, done: [..], error }.
+  async function runOrder(o, runId, phase) {
+    const res = o.result || (o.result = { ok: false, done: [] });
+    const done = res.done, key = step => 'bridge-run-' + runId + '-' + o.orderNo + '-' + step;
     const applied = r => (r && r.alreadyApplied === true ? ' (the Hub says it was already applied)' : '');
     const pickList = async () => (await erp.gateway('fulfillmentOrderPickList', {}, { path: o.id })) || {};
     const statusOf = pl => (pl.Released ? 'Released' : t(pl.Status));
-    const until = async (ok, tries) => { let pl = await pickList(); for (let i = 1; i < tries && !ok(pl); i++) { await sleep(5000); pl = await pickList(); } return pl; };
+    const until = async (ok, tries, gap = 5000) => { let pl = await pickList(); for (let i = 1; i < tries && !ok(pl); i++) { await sleep(gap); pl = await pickList(); } return pl; };
     try {
-      if (o.steps.includes('manifest')) {
+      if (phase === 'manifest') {
         if (o.ccrsFill) {
           const r = await erp.gateway('ccrsUpdateCcrsInfo', o.ccrsFill.model, { confirm: true, idempotencyKey: key('ccrs') });
           done.push(...o.ccrsFill.notes.map(n => n + applied(r)));
@@ -1020,19 +1023,29 @@ const manifestRun = (() => {
         markOrder(o.orderNo, { at: new Date().toISOString(), manifestedAt: new Date().toISOString() });
         done.push('manifested (' + tr.label + ')' + applied(r));
         cache.delete(o.orderNo);
+        const after = await until(p => /^(Manifested|Quarantined|Invoiced)$/.test(statusOf(p)), 7);
+        if (!/^(Manifested|Quarantined|Invoiced)$/.test(statusOf(after))) throw new Error('the manifest was sent but Cultivera still shows the order as "' + (statusOf(after) || 'unknown') + '"; check it in the Hub');
+        if (statusOf(after) === 'Manifested') {
+          await erp.gateway('fulfillmentStartQuarantine', { id: Number(o.id) }, { path: o.id, idempotencyKey: key('quarantine') });
+          done.push('quarantine started');
+        }
+        return res;
       }
-      let pl = await until(p => /^(Manifested|Quarantined|Invoiced)$/.test(statusOf(p)), o.steps.includes('manifest') ? 7 : 1);
-      if (statusOf(pl) === 'Manifested' && (o.steps.includes('manifest') || pl.CanQuarantine === true)) {
-        await erp.gateway('fulfillmentStartQuarantine', { id: Number(o.id) }, { path: o.id, idempotencyKey: key('quarantine') });
+      let pl = await pickList();
+      if (statusOf(pl) === 'Manifested' && pl.CanQuarantine === true) {
+        await erp.gateway('fulfillmentStartQuarantine', { id: Number(o.id) }, { path: o.id, idempotencyKey: key('quarantine2') });
         done.push('quarantine started');
         pl = await pickList();
       }
       if (o.steps.includes('invoice')) {
-        const st = statusOf(pl);
-        if (st !== 'Invoiced') {
-          if (!/^(Manifested|Quarantined)$/.test(st)) throw new Error('Cultivera shows the order as "' + (st || 'unknown') + '", so it cannot be invoiced');
-          const r = await erp.gateway('fulfillmentInvoiceOrder', { id: String(o.id) }, { path: o.id, idempotencyKey: key('invoice') });
-          done.push('invoiced' + applied(r));
+        if (statusOf(pl) !== 'Invoiced') {
+          if (!/^(Manifested|Quarantined)$/.test(statusOf(pl))) throw new Error('Cultivera shows the order as "' + (statusOf(pl) || 'unknown') + '", so it cannot be invoiced');
+          pl = await until(p => statusOf(p) === 'Invoiced' || p.CanInvoice !== false, 25, 10000);       // wait out the CCRS report (up to 4 minutes)
+          if (statusOf(pl) !== 'Invoiced') {
+            if (pl.CanInvoice === false) throw new Error('Cultivera is not offering Invoice yet (the CCRS manifest report is probably still in progress); press Run now later, or the next run invoices and emails it');
+            const r = await erp.gateway('fulfillmentInvoiceOrder', { id: String(o.id) }, { path: o.id, idempotencyKey: key('invoice') });
+            done.push('invoiced' + applied(r));
+          }
         }
         markOrder(o.orderNo, { at: new Date().toISOString(), invoicedAt: new Date().toISOString() });
         cache.delete(o.orderNo);
@@ -1051,8 +1064,9 @@ const manifestRun = (() => {
         InvoiceMessage: pl.HasInvoiceDocument === true ? '' : t(pl.InvoiceMessage), IncludeCOA: true, IncludeWCIAJsonLink: true }, { confirm: true, idempotencyKey: key('email') });
       markOrder(o.orderNo, { at: new Date().toISOString(), emailedAt: new Date().toISOString() });
       done.push('invoice, manifest and COA emailed to ' + (contacts.length ? contacts.map(x => x.Email).join(', ') : c().fallbackEmail + ' (the store has no contact email)') + applied(r));
-      return { ok: true, done };
-    } catch (e) { return { ok: false, done, error: e.message }; }
+      res.ok = true;
+    } catch (e) { res.ok = false; res.error = e.message; }
+    return res;
   }
 
   function summaryText(run) {
@@ -1076,7 +1090,7 @@ const manifestRun = (() => {
       out.push('');
     }
     if (did.length) { out.push('DONE (' + did.length + ')'); for (const o of did) out.push(line(o), ...o.result.done.map(d => '   ' + d)); out.push(''); }
-    if (failed.length) { out.push('FAILED (' + failed.length + '): finish these by hand in the Hub'); for (const o of failed) out.push(line(o), ...o.result.done.map(d => '   done: ' + d), '   STOPPED: ' + o.result.error); out.push(''); }
+    if (failed.length) { out.push('FAILED (' + failed.length + '): finish these by hand in the Hub'); for (const o of failed) out.push(line(o), ...o.result.done.map(d => '   done: ' + d), '   STOPPED: ' + (o.result.error || 'the run ended before the invoice and email')); out.push(''); }
     const notReached = run.mode === 'live' ? todo.filter(o => !o.result) : [];
     if (notReached.length) { out.push('NOT REACHED (' + notReached.length + '): the run stopped before these'); for (const o of notReached) out.push(line(o), '   was going to: ' + o.action); out.push(''); }
     if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : '')); out.push(''); }
@@ -1101,10 +1115,15 @@ const manifestRun = (() => {
       const p = await plan(day);
       rec.orders = p.orders; rec.blockers = p.blockers; rec.hubLogin = p.hubLogin;
       if (mode === 'live') {
-        for (const o of rec.orders.filter(x => x.action !== 'skip')) {          // one order at a time, like the office does
-          busy.step = 'ORD-' + o.orderNo + ': ' + o.action;
+        const todo = rec.orders.filter(x => x.action !== 'skip');
+        const step = async (o, phase) => {                                       // one order at a time, like the office does
+          busy.step = 'ORD-' + o.orderNo + ': ' + (phase === 'manifest' ? 'manifest' : o.steps.filter(x => x !== 'manifest').join(', '));
           lastEventAt = Date.now();                                              // keeps the self-updater from restarting mid-run
-          o.result = await runOrder(o, id);
+          await runOrder(o, id, phase); saveRun(rec);
+        };
+        for (const o of todo.filter(x => x.steps.includes('manifest'))) await step(o, 'manifest');     // pass 1: every manifest
+        for (const o of todo) {                                                  // pass 2: invoice and email
+          if (!(o.result && o.result.error)) await step(o, 'finish');
           const msg = 'ORD-' + o.orderNo + (o.result.ok ? ': ' + o.result.done.join('; ') : ' STOPPED: ' + o.result.error + (o.result.done.length ? ' (after: ' + o.result.done.join('; ') + ')' : ''));
           log('Manifest run: ' + msg);
           try { appendEvents([{ ts: Date.now(), picker: 'bridge', orderNo: o.orderNo, customer: o.store, event: o.result.ok ? 'manifest_done' : 'manifest_failed', product: '', lot: '', before: 0, after: 0, target: 0, detail: clip(msg, 900) }]); } catch (e) {}

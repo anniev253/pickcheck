@@ -253,6 +253,11 @@ only if an earlier run invoiced it without getting the email out. Everything goe
 `fulfillmentInvoiceOrder`, `fulfillmentEmailInvoice`), the same calls the Hub's buttons make, so the
 Hub's permissions and switches apply. It never cancels, releases, shorts or reschedules anything.
 
+A live run works in two passes, the way the office does a batch: every manifest first, then invoice and
+email. Cultivera does not offer Invoice until the CCRS manifest report has gone through (usually within a
+minute); the run waits up to 4 minutes per order for that, and an order still waiting is reported and
+picked up by the next run or by Run now.
+
 Rules:
 
 - An order with an unresolved gun shortage is skipped and its shortages are emailed again (one email).
