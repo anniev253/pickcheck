@@ -132,6 +132,31 @@
       </div>
     </div>
   </div>
+  <div class="notice" id="ccBox" style="margin:10px 0 0">
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+      <div style="flex:1;min-width:240px"><div style="font-weight:700">Morning CCRS manifest check</div><div class="muted" id="ccText">Checking…</div></div>
+      <button class="range-btn secondary" id="ccToggle">Settings</button>
+    </div>
+    <div id="ccForm" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+      <div class="muted" style="margin-bottom:8px">Monday to Thursday the bridge looks at every manifested order on the calendar (the last few days and the days ahead) and checks that the WSLCB sent back its CCRS manifest. For an order without one it re-submits the CCRS data through the Hub, the same as the Re-submit button, then looks again later and emails what arrived. It leaves alone an order whose data was only just sent, and one CCRS rejected (that needs a person). <b>Preview</b> emails what it found and re-submits nothing. <b>Live</b> re-submits.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="ccMode" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px"><option value="off">Off</option><option value="preview">Preview (re-submits nothing)</option><option value="live">Live</option></select>
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px">at <input id="ccTime" type="time" style="font-family:var(--sans);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px"></label>
+        <button class="range-btn" id="ccSave">Save</button>
+        <span class="muted" id="ccResult" style="font-size:13px"></span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+        <input id="ccOnly" placeholder="Re-submit only these orders (optional, e.g. 16579)" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:310px">
+        <button class="range-btn secondary" id="ccPreview">Check now (preview)</button>
+        <button class="range-btn secondary" id="ccLive">Check now and re-submit</button>
+        <span class="muted" id="ccRunResult" style="font-size:13px"></span>
+      </div>
+      <div id="ccLastWrap" style="display:none;margin-top:12px">
+        <div style="font-weight:700;font-size:13px" id="ccLastTitle"></div>
+        <pre id="ccLast" style="white-space:pre-wrap;font-size:12.5px;line-height:1.45;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0 0;max-height:420px;overflow:auto"></pre>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -292,5 +317,43 @@
   $('mfPreview').onclick = () => mfRun('preview');
   $('mfLive').onclick = () => mfRun('live');
   mfStatus();
+
+  /* ---- morning CCRS manifest check ---- */
+  let ccPoll = null, ccFilled = false;
+  async function ccStatus() {
+    try {
+      const s = await fetch('/api/ccrs/status', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json()); if (s.error) throw new Error(s.error);
+      const at = new Date(2000, 0, 1, s.hour, s.minute).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      if (!ccFilled) { $('ccMode').value = s.mode; $('ccTime').value = p2(s.hour) + ':' + p2(s.minute); ccFilled = true; }
+      const last = s.runs[0];
+      const lastTxt = last ? ' Last: ' + fmtWhen(last.startedAt) + (last.secondLook ? ', second look' : ', ' + last.mode) + (last.status === 'finished' && last.counts ? ': ' + last.counts.checked + ' checked, ' + last.counts.missing + ' without a manifest' + (last.secondLook ? '' : last.mode === 'live' ? ', ' + last.counts.resubmitted + ' re-submitted' : ', would re-submit ' + last.counts.wouldResubmit) : ': ' + last.status + (last.error ? ' (' + last.error + ')' : '')) + '.' : '';
+      $('ccText').textContent = s.running ? 'Checking now (' + s.running.mode + '): ' + s.running.step + '…'
+        : (!s.hubReady ? 'Needs the ERP link above to be on. ' : '') + (!s.emailReady ? 'Shortage emails are off, so no result can be emailed. ' : '')
+          + (s.mode === 'off' ? 'Off.' : s.mode === 'preview' ? 'Preview: Mon to Thu at ' + at + ' it emails which manifested orders have no CCRS manifest and re-submits nothing.' : 'LIVE: Mon to Thu at ' + at + ' it re-submits the CCRS data for manifested orders with no CCRS manifest' + (s.recheckMinutes ? ', then looks again ' + s.recheckMinutes + ' minutes later.' : '.'))
+          + lastTxt + (s.secondLookPending ? ' A second look is coming up.' : '');
+      $('ccPreview').disabled = $('ccLive').disabled = !!s.running;
+      if (last && last.summary) { $('ccLastWrap').style.display = ''; $('ccLastTitle').textContent = (last.subject || 'Last check') + (last.emailed ? '  (email: ' + last.emailed + ')' : ''); $('ccLast').textContent = last.summary; }
+      if (s.running && !ccPoll) ccPoll = setInterval(ccStatus, 3000);
+      if (!s.running && ccPoll) { clearInterval(ccPoll); ccPoll = null; $('ccRunResult').textContent = 'Finished.'; }
+    } catch (e) { $('ccText').textContent = 'Could not read the CCRS check status: ' + e.message; }
+  }
+  $('ccToggle').onclick = () => { const f = $('ccForm'); f.style.display = f.style.display === 'none' ? '' : 'none'; };
+  $('ccSave').onclick = async () => {
+    const mode = $('ccMode').value, tm = ($('ccTime').value || '06:00').split(':').map(Number);
+    if (mode === 'live' && !confirm('Switch the morning CCRS check to LIVE?\n\nFrom the next check it will re-submit the CCRS data for manifested orders that have no CCRS manifest, without anyone watching.')) return;
+    $('ccResult').textContent = 'Saving…';
+    try { await post('/api/settings/ccrs', { mode, hour: tm[0], minute: tm[1] || 0 }); $('ccResult').textContent = 'Saved.'; ccFilled = false; await ccStatus(); }
+    catch (e) { $('ccResult').textContent = 'Save failed: ' + e.message; }
+  };
+  async function ccRun(mode) {
+    const only = ($('ccOnly').value.match(/\d{3,}/g) || []);
+    if (mode === 'live' && !confirm('Check now and re-submit the CCRS data for ' + (only.length ? 'ONLY ' + only.map(n => 'ORD-' + n).join(', ') + ', if it has no CCRS manifest' : 'every manifested order that has no CCRS manifest') + '?')) return;
+    $('ccRunResult').textContent = 'Starting…';
+    try { await post('/api/ccrs/run', { mode, confirm: mode === 'live', orders: only }); $('ccRunResult').textContent = 'Checking the orders…'; await ccStatus(); }
+    catch (e) { $('ccRunResult').textContent = 'Could not start: ' + e.message; }
+  }
+  $('ccPreview').onclick = () => ccRun('preview');
+  $('ccLive').onclick = () => ccRun('live');
+  ccStatus();
 })();
 </script>

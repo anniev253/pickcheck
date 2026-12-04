@@ -288,6 +288,37 @@ Record: `data/manifest-runs.json`. Event log rows: `manifest_done`, `manifest_fa
 `GET /api/manifest/status`, `POST /api/manifest/run {mode, day, confirm}`,
 `POST /api/settings/manifest {mode, hour, minute}`.
 
+## Morning CCRS manifest check (Mon to Thu, through the Hub)
+
+After an order is manifested, Cultivera uploads the manifest data to the WSLCB's CCRS and CCRS answers
+with the official manifest. Sometimes that answer never comes, and someone has to re-submit the CCRS
+data. Monday to Thursday at 6:00 am the bridge checks this itself. Switch and settings: `/admin` →
+**Morning CCRS manifest check**.
+
+It looks at every order on the Hub calendar from `ccrs.daysBack` (3) days ago to `ccrs.daysAhead` (4)
+days ahead whose Cultivera status is Manifested, Quarantined, Invoiced or Released. An order has its
+CCRS manifest when Cultivera shows the CCRS manifest accepted, or one of its CCRS submissions was
+accepted, or the "Official CCRS Manifest" document is on the order. For an order without one:
+
+- **Re-submit** the CCRS data through the Hub (`cultivera-gateway` → `ccrsSubmitCcrs`, the same call
+  as the Hub's Re-submit button), unless one of the following applies.
+- **Wait** when the last submission is recent: CCRS is probably still working on it. "Recent" follows
+  CCRS's own processing times (`ccrsStats`), between 15 minutes and 4 hours.
+- **Leave for a person** when CCRS rejected the manifest (the data has to be fixed first), when the
+  CCRS contact details on the order are incomplete, when this check already re-submitted that order
+  `ccrs.maxPerOrder` (3) times, or when more than `ccrs.maxPerRun` (30) orders are missing at once
+  (that looks like a CCRS outage).
+
+Modes (`ccrs.mode`): **preview** (the default) emails what it found and re-submits nothing; **live**
+re-submits; **off**. After a live check that re-submitted or is waiting on something, it looks again
+`ccrs.recheckMinutes` (90) later, re-submits nothing, and emails which manifests arrived and which are
+still missing. One email per check; the same text is on `/admin`. It does not start while a manifest
+run is in progress, and it changes nothing else on the order.
+
+Record: `data/ccrs-checks.json`. Event log rows: `ccrs_resubmitted`, `ccrs_resubmit_failed`. API:
+`GET /api/ccrs/status`, `POST /api/ccrs/run {mode, confirm, orders}`,
+`POST /api/settings/ccrs {mode, hour, minute}`.
+
 ## Updating the bridge from GitHub
 
 The code lives in a GitHub repository. The bridge can fetch the latest version itself, so changes

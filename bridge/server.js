@@ -54,6 +54,10 @@ function loadConfig() {
     fallbackEmail: 'info@oleumlabs.com', fallbackPhone: '0000000000',
     vehicles: { 'justin marsh': 18, 'nate park': 27, 'mariah kerrihard': 33, 'maleah gregg': 5, 'brian matlock': 6 } }, c.manifest || {});
   if (!/^(off|preview|live)$/.test(out.manifest.mode)) out.manifest.mode = 'preview';
+  // Morning CCRS manifest check (Mon-Thu): re-submit CCRS data for manifested orders whose CCRS manifest never arrived.
+  // mode: "preview" (default: reports what is missing, re-submits nothing), "live", or "off".
+  out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, daysBack: 3, daysAhead: 4, maxPerOrder: 3, maxPerRun: 30 }, c.ccrs || {});
+  if (!/^(off|preview|live)$/.test(out.ccrs.mode)) out.ccrs.mode = 'preview';
   return out;
 }
 function saveConfigPatch(patch) {
@@ -1231,6 +1235,204 @@ const manifestRun = (() => {
   return { run, plan, tick, recover, status, targetDay, running: () => !!busy };
 })();
 
+// ---------------------------------------------------------------- morning CCRS manifest check (Mon-Thu, through the Hub)
+// After an order is manifested, Cultivera uploads the manifest data to the WSLCB's CCRS, and CCRS answers with the official
+// manifest (the "Manifest Generated" email). Sometimes that answer never comes and the office has to re-submit the CCRS
+// data by hand. Each morning this looks at every manifested order on the Hub calendar from ccrs.daysBack days ago to
+// ccrs.daysAhead days ahead and, for one with no accepted CCRS manifest, re-submits the data the way the Hub's own
+// "Re-submit CCRS data" button does (cultivera-gateway ccrsSubmitCcrs). It then looks again ccrs.recheckMinutes later and
+// emails what arrived. "Has its manifest" = Cultivera shows the CCRS manifest accepted, or an accepted CCRS submission, or
+// the "Official CCRS Manifest" document on the order.
+// It does not re-submit when: the last submission is recent (CCRS is probably still working on it), CCRS rejected it (the
+// data needs fixing first), the CCRS contact details are incomplete, or it already re-submitted that order ccrs.maxPerOrder times.
+const ccrsCheck = (() => {
+  const FILE = path.join(DATA_DIR, 'ccrs-checks.json');
+  const c = () => cfg.ccrs;
+  const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const t = v => String(v == null ? '' : v).trim();
+  const rowsOf = r => Array.isArray(r) ? r : (r && Array.isArray(r.Data) ? r.Data : []);
+  const dayLabel = day => new Date(day + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  const when = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString([], { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+  const mins = s => { const m = Math.round(s / 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
+  const STATUS = { 1: 'queued', 2: 'upload failed', 3: 'uploaded, no answer from CCRS', 4: 'rejected by CCRS', 5: 'accepted' };
+  let busy = null, followUp = null;
+
+  const load = () => { try { const s = JSON.parse(fs.readFileSync(FILE, 'utf8')); return { runs: s.runs || [], orders: s.orders || {} }; } catch (e) { return { runs: [], orders: {} }; } };
+  const save = s => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(s, null, 1)); } catch (e) { log('CCRS check: could not save its record: ' + e.message); } };
+  const saveRun = run => { const s = load(); const i = s.runs.findIndex(r => r.id === run.id); if (i >= 0) s.runs[i] = run; else s.runs.push(run); s.runs = s.runs.slice(-30); save(s); };
+  const noteResubmit = no => { const s = load(); const o = s.orders[no] ||= { resubmits: [] }; o.resubmits.push(new Date().toISOString());
+    const cut = Date.now() - 45 * 86400000; for (const k of Object.keys(s.orders)) if (!s.orders[k].resubmits.some(x => Date.parse(x) > cut)) delete s.orders[k]; save(s); };
+  const listBody = no => ({ Page: { Skip: 0, Take: 20, Sort: [{ field: 'DateCreated', dir: 'desc' }], HasSortInfo: true }, DateFrom: null, DateTo: null, ReportNames: [12], ManifestRef: '', Status: [], ReportTypes: [], OrderNumber: String(no), ShowUploadDisabledOnly: false });
+
+  // Where one manifested order stands with CCRS. Reads only.
+  async function inspect(o) {
+    const pl = (await erp.gateway('fulfillmentOrderPickList', {}, { path: o.id })) || {};
+    if (pl.CCRSAccepted === true) return { has: true, how: 'accepted by CCRS' + (pl.CCRSAcceptedRejectedDate ? ' ' + when(pl.CCRSAcceptedRejectedDate) : '') };
+    const subs = rowsOf(await erp.gateway('ccrsCcrsList', listBody(o.orderNo)))
+      .filter(x => Number(x.OrderId) === Number(o.id) || Number(x.OrderNo) === Number(o.orderNo))
+      .filter(x => /manifest/i.test(t(x.ReportName)) || Number(x.Report) === 12)
+      .sort((a, b) => (Date.parse(b.DateCreated) || 0) - (Date.parse(a.DateCreated) || 0));
+    if (subs.some(x => x.Accepted === true || Number(x.Status) === 5)) return { has: true, how: 'a CCRS submission was accepted' };
+    const docs = rowsOf(await erp.gateway('ordersFiles', {}, { path: o.id }));
+    if (docs.some(d => /official\s*ccrs\s*manifest/i.test(t(d.Name)) && t(d.Path))) return { has: true, how: 'the Official CCRS Manifest is on the order' };
+    const latest = subs[0] || null;
+    return { has: false, submissions: subs.length, latest: latest ? { status: Number(latest.Status) || 0, at: latest.UploadedDate || latest.DateCreated || '', message: t(latest.UploadMessage) } : null, ccrsMessage: t(pl.CCRSMessage) };
+  }
+  // CCRS contact details Cultivera insists on before it will report a manifest (same check as the Hub's button).
+  async function contactGaps(o) {
+    const cc = (await erp.gateway('ccrsOrderCcrsInfo', {}, { path: o.id })) || {};
+    const gaps = [];
+    if (!t(cc.OriginLicenseePhone)) gaps.push('our licence phone');
+    if (!EMAIL.test(t(cc.OriginLicenseeEmailAddress))) gaps.push('our licence email');
+    if (!t(cc.DestinationLicenseePhone)) gaps.push('the store\'s CCRS phone');
+    if (!EMAIL.test(t(cc.DestinationLicenseeEmailAddress))) gaps.push('the store\'s CCRS email');
+    return gaps;
+  }
+
+  // The manifested orders on the calendar in the window, each with its CCRS standing and what to do about it.
+  async function survey(now = Date.now()) {
+    const today = localDay(now), days = [];
+    for (let d = -(Number(c().daysBack) || 0); d <= (Number(c().daysAhead) || 0); d++) days.push(localDay(Date.parse(today + 'T12:00:00') + d * 86400000));
+    const byNo = new Map();
+    for (const day of days) for (const o of await erp.leaving(day)) if (!byNo.has(String(o.orderNo))) byNo.set(String(o.orderNo), { orderNo: String(o.orderNo), store: o.store || '', city: o.city || '', day });
+    const all = [...byNo.values()];
+    await pool(all, 5, async o => {
+      try { const cult = await getOrder(o.orderNo, true); Object.assign(o, { id: cult.id, status: cult.released ? 'Released' : t(cult.status), cancelled: !!cult.cancelled }); if (!o.store) o.store = cult.customer || ''; }
+      catch (e) { o.cultError = e.message; }
+    });
+    const manifested = all.filter(o => !o.cultError && !o.cancelled && /^(Manifested|Quarantined|Invoiced|Released)$/.test(o.status));
+    let lag = 3600, lagNote = '';
+    try {
+      const st = (await erp.gateway('ccrsStats', {})) || {};
+      const vals = [st.CurrentProcessingTimeSeconds, st.Last6Hours && st.Last6Hours.AvgSeconds, st.Last12Hours && st.Last12Hours.AvgSeconds, st.Last24Hours && st.Last24Hours.AvgSeconds].map(Number).filter(v => Number.isFinite(v) && v > 0);
+      if (vals.length) { lag = Math.min(4 * 3600, Math.max(900, ...vals)); lagNote = 'CCRS has been taking about ' + mins(Math.max(...vals)) + ' to answer lately.'; }
+    } catch (e) {}
+    const st = load();
+    await pool(manifested, 4, async o => {
+      try {
+        const r = await inspect(o);
+        Object.assign(o, r);
+        if (r.has) { o.action = 'ok'; return; }
+        const age = r.latest && r.latest.at ? (now - Date.parse(r.latest.at)) / 1000 : null;
+        const tried = ((st.orders[o.orderNo] || {}).resubmits || []).length;
+        o.last = r.latest ? 'last submission ' + when(r.latest.at) + ': ' + (STATUS[r.latest.status] || 'status ' + r.latest.status) : 'no CCRS submission on record';
+        if (r.latest && r.latest.status === 4) { o.action = 'report'; o.reason = (r.latest.message ? 'CCRS said: "' + clip(r.latest.message, 200) + '". ' : '') + 'The data has to be fixed in Cultivera before it is sent again'; return; }
+        if (age != null && age < lag) { o.action = 'wait'; o.reason = 'submitted ' + mins(age) + ' ago; CCRS is probably still working on it'; return; }
+        if (tried >= (Number(c().maxPerOrder) || 3)) { o.action = 'report'; o.reason = 'already re-submitted ' + tried + ' times by this check with no answer: look at it by hand'; return; }
+        const gaps = await contactGaps(o);
+        if (gaps.length) { o.action = 'report'; o.reason = 'Cultivera will not report this manifest without ' + gaps.join(', ') + ': fill that in on the order\'s Manifest Information page, then re-submit'; return; }
+        o.action = 'resubmit';
+      } catch (e) { o.action = 'report'; o.reason = 'could not be checked through the Hub (' + e.message + ')'; }
+    });
+    let blocked = '';
+    try { const acc = await erp.access(); blocked = acc.can('ccrsSubmitCcrs') || ''; } catch (e) {}
+    return { days, lagNote, blocked, checked: manifested, notManifested: all.filter(o => !o.cultError && !o.cancelled && !/^(Manifested|Quarantined|Invoiced|Released)$/.test(o.status)).length, unreadable: all.filter(o => o.cultError).map(o => o.orderNo) };
+  }
+
+  function summaryText(run) {
+    const line = o => 'ORD-' + o.orderNo + '  ' + (o.store || '') + '  (leaves ' + dayLabel(o.day) + ', ' + o.status + ')';
+    const ok = run.orders.filter(o => o.action === 'ok'), todo = run.orders.filter(o => o.action === 'resubmit'), wait = run.orders.filter(o => o.action === 'wait'), rep = run.orders.filter(o => o.action === 'report');
+    const out = [];
+    if (run.followUpOf) out.push('Second look, ' + c().recheckMinutes + ' minutes after the ' + (run.trigger === 'schedule' ? 'morning ' : '') + 'check.', '');
+    else if (run.mode === 'preview') out.push('PREVIEW ONLY. Nothing was re-submitted. This is what the morning CCRS check found and would do.', '');
+    if (run.error) out.push('THE CHECK STOPPED: ' + run.error, '');
+    out.push('Manifested orders on the calendar from ' + dayLabel(run.days[0]) + ' to ' + dayLabel(run.days[run.days.length - 1]) + ': ' + run.orders.length + '. With their CCRS manifest: ' + ok.length + '. Without: ' + (run.orders.length - ok.length) + '.', '');
+    if (run.blocked && todo.length) out.push('ATTENTION: re-submitting is not allowed: ' + run.blocked + '.', '');
+    if (todo.length) {
+      out.push(run.followUpOf ? 'STILL WITHOUT A CCRS MANIFEST (' + todo.length + ')' : run.mode === 'live' ? 'RE-SUBMITTED (' + todo.filter(o => o.result && o.result.ok).length + ' of ' + todo.length + ')' : 'WOULD RE-SUBMIT (' + todo.length + ')');
+      for (const o of todo) out.push(line(o), '   ' + o.last, ...(o.result ? ['   ' + (o.result.ok ? 're-submitted ' + when(o.result.at) : 'RE-SUBMIT FAILED: ' + o.result.error)] : []));
+      out.push('');
+    }
+    if (wait.length) { out.push('WAITING ON CCRS (' + wait.length + '): not re-submitted'); for (const o of wait) out.push(line(o), '   ' + o.reason); out.push(''); }
+    if (rep.length) { out.push('NEEDS A PERSON (' + rep.length + ')'); for (const o of rep) out.push(line(o), '   ' + (o.last ? o.last + '. ' : '') + o.reason); out.push(''); }
+    if (run.arrived && run.arrived.length) { out.push('ARRIVED SINCE THE FIRST CHECK (' + run.arrived.length + ')'); for (const o of run.arrived) out.push(line(o), '   ' + o.how); out.push(''); }
+    if (run.lagNote) out.push(run.lagNote);
+    if (run.unreadable && run.unreadable.length) out.push('Could not be read from Cultivera: ' + run.unreadable.map(n => 'ORD-' + n).join(', ') + '.');
+    out.push('', 'Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
+    return out.join('\n');
+  }
+
+  // One check. opts: { mode: 'preview'|'live', trigger, only: [order numbers], followUpOf: run id }
+  async function run(opts = {}) {
+    if (busy) throw httpError(409, 'A CCRS check is already in progress.');
+    if (!cfg.erp.enabled || !erp.configured()) throw httpError(400, 'The Hub link is off. Turn it on at /admin first.');
+    const mode = opts.mode === 'live' ? 'live' : 'preview';
+    const id = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+    const rec = { id, mode, trigger: opts.trigger || 'manual', ranOn: localDay(Date.now()), startedAt: new Date().toISOString(), status: 'running', orders: [], days: [localDay(Date.now())], followUpOf: opts.followUpOf || '' };
+    busy = { id, mode, startedAt: rec.startedAt, step: 'reading the orders' };
+    saveRun(rec);
+    log('CCRS check (' + (opts.followUpOf ? 'second look' : mode + ', ' + rec.trigger) + ') started');
+    try {
+      const s = await survey();
+      Object.assign(rec, { days: s.days, lagNote: s.lagNote, blocked: s.blocked, unreadable: s.unreadable });
+      const slim = o => ({ orderNo: o.orderNo, id: o.id, store: o.store, day: o.day, status: o.status, action: o.action, how: o.how || '', last: o.last || '', reason: o.reason || '' });
+      rec.orders = s.checked.map(slim);
+      if (opts.followUpOf) {
+        // second look: nothing is re-submitted; say which of the morning's missing ones have arrived
+        const prev = load().runs.find(r => r.id === opts.followUpOf), was = new Set(((prev && prev.orders) || []).filter(o => o.action !== 'ok').map(o => o.orderNo));
+        rec.arrived = rec.orders.filter(o => o.action === 'ok' && was.has(o.orderNo));
+        rec.firstResubmitted = (prev && prev.counts && prev.counts.resubmitted) || 0;
+      } else {
+        const only = Array.isArray(opts.only) && opts.only.length ? new Set(opts.only.map(x => String(x).replace(/\D/g, '')).filter(Boolean)) : null;
+        if (only) for (const o of rec.orders) if (o.action === 'resubmit' && !only.has(o.orderNo)) { o.action = 'report'; o.reason = 'left out on purpose: this check was limited to ' + [...only].map(n => 'ORD-' + n).join(', '); }
+        if (mode === 'live' && !s.blocked) {
+          let n = 0;
+          for (const o of rec.orders.filter(x => x.action === 'resubmit')) {
+            if (++n > (Number(c().maxPerRun) || 30)) { o.action = 'report'; o.reason = 'not re-submitted: more than ' + c().maxPerRun + ' orders were missing their manifest in one check, which looks like a CCRS outage'; continue; }
+            busy.step = 'ORD-' + o.orderNo + ': re-submitting CCRS data'; lastEventAt = Date.now();
+            try { await erp.gateway('ccrsSubmitCcrs', {}, { path: o.id, confirm: true, idempotencyKey: 'bridge-ccrs-' + id + '-' + o.orderNo }); o.result = { ok: true, at: new Date().toISOString() }; noteResubmit(o.orderNo); }
+            catch (e) { o.result = { ok: false, error: e.message }; }
+            const msg = 'ORD-' + o.orderNo + (o.result.ok ? ': CCRS data re-submitted (' + o.last + ')' : ': CCRS re-submit FAILED: ' + o.result.error);
+            log('CCRS check: ' + msg);
+            try { appendEvents([{ ts: Date.now(), picker: 'bridge', orderNo: o.orderNo, customer: o.store, event: o.result.ok ? 'ccrs_resubmitted' : 'ccrs_resubmit_failed', product: '', lot: '', before: 0, after: 0, target: 0, detail: clip(msg, 600) }]); } catch (e) {}
+            saveRun(rec);
+          }
+        }
+      }
+      rec.status = 'finished';
+    } catch (e) { rec.status = 'error'; rec.error = e.message; log('CCRS check stopped: ' + e.message); }
+    rec.finishedAt = new Date().toISOString();
+    const missing = rec.orders.filter(o => o.action !== 'ok'), sent = rec.orders.filter(o => o.result && o.result.ok).length, would = rec.orders.filter(o => o.action === 'resubmit').length;
+    rec.counts = { checked: rec.orders.length, missing: missing.length, resubmitted: sent, wouldResubmit: would };
+    rec.summary = summaryText(rec);
+    rec.subject = rec.error ? 'CCRS manifest check STOPPED: ' + clip(rec.error, 120)
+      : opts.followUpOf ? 'CCRS manifests, second look: ' + (missing.length ? missing.length + ' still missing' : 'all ' + rec.orders.length + ' received')
+      : !missing.length ? 'CCRS manifests: all ' + rec.orders.length + ' received'
+      : mode === 'live' ? 'CCRS manifests: ' + missing.length + ' missing, ' + sent + ' re-submitted' : 'CCRS manifest check PREVIEW: ' + missing.length + ' missing, would re-submit ' + would + ' (nothing was sent)';
+    // a second look is worth an email when a manifest arrived, or when one that was re-submitted is still missing
+    const quiet = opts.followUpOf && !rec.error && !(rec.arrived && rec.arrived.length) && !(missing.length && rec.firstResubmitted);
+    if (opts.email !== false && !quiet) { const r = await notify.send(rec.subject, rec.summary); rec.emailed = r.ok ? 'sent' : 'not sent: ' + r.message; }
+    saveRun(rec);
+    busy = null;
+    log('CCRS check ' + rec.status + ': ' + rec.orders.length + ' manifested orders, ' + missing.length + ' without a CCRS manifest, ' + sent + ' re-submitted');
+    // look again later when something was re-submitted or is still waiting on CCRS
+    if (!opts.followUpOf && rec.status === 'finished' && mode === 'live' && (sent || rec.orders.some(o => o.action === 'wait')) && Number(c().recheckMinutes) > 0) {
+      clearTimeout(followUp);
+      followUp = setTimeout(() => run({ mode: 'preview', trigger: rec.trigger, followUpOf: id }).catch(e => log('CCRS second look: ' + e.message)), Number(c().recheckMinutes) * 60000);
+    }
+    return rec;
+  }
+
+  // Timer: Mon-Thu at ccrs.hour:minute, once per day (later the same day if the bridge was not running then).
+  function tick() {
+    try {
+      const m = c(); if (busy || m.mode === 'off' || !cfg.erp.enabled || !erp.configured() || manifestRun.running()) return;
+      const now = new Date(), today = localDay(now.getTime()), dow = now.getDay();
+      if (dow < 1 || dow > 4) return;
+      if (load().runs.some(r => r.trigger === 'schedule' && r.ranOn === today && !r.followUpOf)) return;
+      if (now < new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(m.hour) || 0, Number(m.minute) || 0)) return;
+      run({ mode: m.mode, trigger: 'schedule' }).catch(e => log('CCRS check: ' + e.message));
+    } catch (e) { log('CCRS check timer: ' + e.message); }
+  }
+  function status() {
+    const m = c(), s = load();
+    return { mode: m.mode, hour: Number(m.hour) || 0, minute: Number(m.minute) || 0, recheckMinutes: Number(m.recheckMinutes) || 0, running: busy, secondLookPending: !!(followUp && !followUp._destroyed),
+      hubReady: !!(cfg.erp.enabled && erp.configured()), emailReady: !!(cfg.notify.enabled && cfg.notify.to),
+      runs: s.runs.slice(-6).reverse().map((r, i) => ({ id: r.id, mode: r.mode, trigger: r.trigger, startedAt: r.startedAt, finishedAt: r.finishedAt || null, status: r.status, error: r.error || '', counts: r.counts || null, emailed: r.emailed || '', subject: r.subject || '', secondLook: !!r.followUpOf, summary: i === 0 ? (r.summary || '') : undefined })) };
+  }
+  return { run, tick, status, running: () => !!busy };
+})();
+
 // ---------------------------------------------------------------- self-update from GitHub
 // The code lives in a GitHub repo (config "updates.repo", e.g. "oleumlabs/pickcheck"). "Update now" downloads the latest
 // commit, checks the new server files load, backs up the current files, swaps them in and restarts. config.json, data/
@@ -1422,6 +1624,27 @@ const server = http.createServer(async (req, res) => {
         log('Manifest run settings saved (mode ' + cfg.manifest.mode + ', ' + cfg.manifest.hour + ':' + pad(cfg.manifest.minute) + ')');
         return send(res, 200, manifestRun.status());
       }
+      // Morning CCRS manifest check: status, settings, and "check now" (answers at once, carries on in the background).
+      if (p === '/api/ccrs/status') return send(res, 200, ccrsCheck.status());
+      if (req.method === 'POST' && p === '/api/settings/ccrs') {
+        const body = await readBody(req);
+        const patch = { ccrs: {} };
+        if (/^(off|preview|live)$/.test(body.mode || '')) patch.ccrs.mode = body.mode;
+        if (Number.isInteger(body.hour) && body.hour >= 0 && body.hour <= 23) patch.ccrs.hour = body.hour;
+        if (Number.isInteger(body.minute) && body.minute >= 0 && body.minute <= 59) patch.ccrs.minute = body.minute;
+        saveConfigPatch(patch); Object.assign(cfg.ccrs, patch.ccrs);
+        log('CCRS check settings saved (mode ' + cfg.ccrs.mode + ', ' + cfg.ccrs.hour + ':' + pad(cfg.ccrs.minute) + ')');
+        return send(res, 200, ccrsCheck.status());
+      }
+      if (req.method === 'POST' && p === '/api/ccrs/run') {
+        const body = await readBody(req);
+        const mode = body.mode === 'live' ? 'live' : 'preview';
+        if (mode === 'live' && body.confirm !== true) return send(res, 400, { error: 'A live check needs "confirm": true.' });
+        if (ccrsCheck.running()) return send(res, 409, { error: 'A CCRS check is already in progress.' });
+        if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on above first.' });
+        ccrsCheck.run({ mode, trigger: 'manual', only: Array.isArray(body.orders) ? body.orders.slice(0, 60) : null }).catch(e => log('CCRS check: ' + e.message));
+        return send(res, 200, { ok: true, started: true, mode });
+      }
       if (req.method === 'POST' && p === '/api/manifest/run') {
         const body = await readBody(req);
         const mode = body.mode === 'live' ? 'live' : 'preview';
@@ -1599,6 +1822,9 @@ server.listen(cfg.port, '::', async () => {
   // Daily manifest run: Mon-Thu at manifest.hour:minute (default 2:00 pm). "preview" mode files nothing.
   log('Manifest run: ' + (cfg.manifest.mode === 'off' ? 'off' : cfg.manifest.mode + ' mode, Mon-Thu at ' + cfg.manifest.hour + ':' + pad(cfg.manifest.minute)));
   setTimeout(() => { manifestRun.recover(); manifestRun.tick(); setInterval(manifestRun.tick, 30000); }, 60000);
+  // Morning CCRS manifest check: Mon-Thu at ccrs.hour:minute (default 6:00 am). "preview" mode re-submits nothing.
+  log('CCRS check: ' + (cfg.ccrs.mode === 'off' ? 'off' : cfg.ccrs.mode + ' mode, Mon-Thu at ' + cfg.ccrs.hour + ':' + pad(cfg.ccrs.minute)));
+  setTimeout(() => { ccrsCheck.tick(); setInterval(ccrsCheck.tick, 30000); }, 90000);
   // Unattended updates. "idle": check GitHub every 10 minutes and install a pending update once the gun has been idle
   // for updates.idleMinutes. "hour": only during updates.autoHour. "manual": never (reports page only).
   if (cfg.updates.repo) {
@@ -1608,7 +1834,7 @@ server.listen(cfg.port, '::', async () => {
     if (u.auto !== 'manual') setInterval(async () => {
       try {
         if (u.auto === 'hour' && new Date().getHours() !== u.autoHour) return;
-        if (manifestRun.running()) return;                               // never restart in the middle of a manifest run
+        if (manifestRun.running() || ccrsCheck.running()) return;        // never restart in the middle of a manifest run or CCRS check
         if (Date.now() - Math.max(lastEventAt, Date.parse(STARTED_AT)) < u.idleMinutes * 60 * 1000) return;   // gun busy, or just restarted
         const s = await updateStatus();
         if (s.updateAvailable) { await applyUpdate('automatic'); restartSoon(); }
