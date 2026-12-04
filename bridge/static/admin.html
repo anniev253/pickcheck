@@ -395,8 +395,7 @@
         + '\n\nPress the button once the order itself is right (the quantity corrected in Cultivera, or the units found). It clears the shortage here and manifests, invoices and emails ' + (nos.length > 1 ? 'these orders' : 'this order') + (day ? ' for ' + dayTxt(day) : '') + ' straight away. You get the usual result email.';
     } catch (e) { $('fxText').textContent = 'Could not read the order: ' + e.message; }
     $('fxGo').onclick = async () => {
-      if (!confirm('Manifest, invoice and email ' + names + ' now?\n\nThis clears the shortage on the gun\'s list and cannot be undone from here.')) return;
-      $('fxGo').disabled = true; $('fxResult').textContent = 'Starting…';
+      $('fxGo').disabled = true;                                           // the button is the confirmation: no second "are you sure" box $('fxResult').textContent = 'Starting…';
       try {
         await post('/api/manifest/fixed', { orders: nos, day, confirm: true });
         $('fxResult').textContent = 'Working on it… this takes a few minutes. You can leave this page; the result is emailed.';

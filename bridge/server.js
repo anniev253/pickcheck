@@ -754,7 +754,13 @@ function smtpSend(o) {
       await cmd('DATA', [354]);
       const body = String(o.text || '').replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
       const msg = ['From: ' + (o.fromName ? '"' + o.fromName.replace(/"/g, '') + '" <' + (o.from || o.user) + '>' : (o.from || o.user)), 'To: ' + to.join(', '), 'Subject: ' + String(o.subject || '').replace(/[\r\n]+/g, ' '),
-        'Date: ' + new Date().toUTCString(), 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', 'X-Mailer: PickCheck bridge', '', body].join('\r\n');
+        'Date: ' + new Date().toUTCString(), 'MIME-Version: 1.0',
+        ...(o.html ? (() => {                                                   // a text part and an HTML part (the one with buttons); mail programs show the HTML
+          const bound = 'pc-' + Date.now().toString(36) + Math.random().toString(36).slice(2), b64 = v => Buffer.from(String(v), 'utf8').toString('base64').replace(/.{76}/g, '$&\r\n');
+          return ['Content-Type: multipart/alternative; boundary="' + bound + '"', 'X-Mailer: PickCheck bridge', '',
+            '--' + bound, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: base64', '', b64(o.text || ''),
+            '--' + bound, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '', b64(o.html), '--' + bound + '--'];
+        })() : ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', 'X-Mailer: PickCheck bridge', '', body])].join('\r\n');
       await cmd(msg + '\r\n.', [250], 'send');
       finished = true; try { sock.write('QUIT\r\n'); sock.end(); } catch (x) {}
       resolve({ ok: true, to });
@@ -767,11 +773,28 @@ const notify = (() => {
   let last = null;
   const c = () => cfg.notify;
   const configured = () => !!(c().host && c().user && c().password && c().to);
+  // An email whose text carries a "shortage fixed" link (/admin?fixed=...) also goes out as HTML, with that link drawn as a
+  // button. The link line is replaced by the button; everything else reads the same as the text. Other emails stay plain text.
+  const FIX_URL = /https?:\/\/[^\s<>"]+\/admin\?fixed=([\d,]+)[^\s<>"]*/;
+  function htmlWithButtons(text) {
+    if (!FIX_URL.test(text)) return '';
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const out = [];
+    for (const line of String(text).split('\n')) {
+      const m = line.match(FIX_URL);
+      if (!m) { out.push(esc(line).replace(/^ +/, s => '&nbsp;'.repeat(s.length)).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1">$1</a>') + '<br>'); continue; }
+      const nos = m[1].split(',').filter(Boolean);
+      const label = nos.length === 1 ? 'ORD-' + nos[0] + ' is fixed: manifest it now' : 'All ' + nos.length + ' are fixed (' + nos.map(n => 'ORD-' + n).join(', ') + '): manifest them now';
+      out.push('<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:8px 0 10px 0"><tr><td bgcolor="#1d6b3a" style="background:#1d6b3a;border-radius:8px;padding:12px 22px">'
+        + '<a href="' + esc(m[0]) + '" style="color:#ffffff;text-decoration:none;font-weight:bold;font-family:Segoe UI,Arial,sans-serif;font-size:15px;display:inline-block">' + esc(label) + '</a></td></tr></table>');
+    }
+    return '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111">' + out.join('\n') + '</div></body></html>';
+  }
   async function send(subject, text) {
     try {
       if (!c().enabled) return record({ ok: false, status: 'disabled', message: 'email notifications are turned off', subject });
       if (!configured()) return record({ ok: false, status: 'unconfigured', message: 'email is not set up', subject });
-      await smtpSend({ host: c().host, port: c().port, user: c().user, password: c().password, from: c().from || c().user, fromName: 'Oleum Orders', to: c().to, subject, text });
+      await smtpSend({ host: c().host, port: c().port, user: c().user, password: c().password, from: c().from || c().user, fromName: 'Oleum Orders', to: c().to, subject, text, html: htmlWithButtons(text) });
       return record({ ok: true, status: 'sent', message: 'sent to ' + c().to + ': ' + subject, subject });
     } catch (e) { return record({ ok: false, status: 'error', message: e.message, subject }); }
   }
@@ -858,7 +881,7 @@ async function remindShortages(orderNos, reason, day) {
   const r = await notify.send('Not manifested: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (unresolved shortage)',
     [clip(reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
       ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
-      'WHEN AN ORDER IS FIXED (quantity corrected on the order, or the units found): open its link and press the button. That clears the shortage here and manifests, invoices and emails the order straight away.',
+      'WHEN AN ORDER IS FIXED (quantity corrected on the order, or the units found): open it below and confirm on the page that opens. That clears the shortage here and manifests, invoices and emails the order straight away.',
       ...nos.map(n => '   ORD-' + n + ':  ' + fixLink([n], day)), ...(nos.length > 1 ? ['   All ' + nos.length + ' at once:  ' + fixLink(nos, day)] : []), '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
   return { sent: !!r.ok, message: r.message, orders: nos, shortages: open };
 }
