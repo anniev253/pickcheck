@@ -784,7 +784,8 @@ const notify = (() => {
       const m = line.match(FIX_URL);
       if (!m) { out.push(esc(line).replace(/^ +/, s => '&nbsp;'.repeat(s.length)).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1">$1</a>') + '<br>'); continue; }
       const nos = m[1].split(',').filter(Boolean);
-      const label = nos.length === 1 ? 'ORD-' + nos[0] + ' is fixed: manifest it now' : 'All ' + nos.length + ' are fixed (' + nos.map(n => 'ORD-' + n).join(', ') + '): manifest them now';
+      // the button says what the line says before its link: "ORD-16550 - STORE NAME - Fixed"
+      const label = line.slice(0, m.index).trim().replace(/:$/, '').trim() || (nos.length === 1 ? 'ORD-' + nos[0] + ' - Fixed' : 'All ' + nos.length + ' orders - Fixed');
       out.push('<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:8px 0 10px 0"><tr><td bgcolor="#1d6b3a" style="background:#1d6b3a;border-radius:8px;padding:12px 22px">'
         + '<a href="' + esc(m[0]) + '" style="color:#ffffff;text-decoration:none;font-weight:bold;font-family:Segoe UI,Arial,sans-serif;font-size:15px;display:inline-block">' + esc(label) + '</a></td></tr></table>');
     }
@@ -882,7 +883,7 @@ async function remindShortages(orderNos, reason, day) {
     [clip(reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
       ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
       'WHEN AN ORDER IS FIXED (quantity corrected on the order, or the units found): open it below and confirm on the page that opens. That clears the shortage here and manifests, invoices and emails the order straight away.',
-      ...nos.map(n => '   ORD-' + n + ':  ' + fixLink([n], day)), ...(nos.length > 1 ? ['   All ' + nos.length + ' at once:  ' + fixLink(nos, day)] : []), '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
+      ...nos.map(n => '   ORD-' + n + ' - ' + ((open.find(x => x.orderNo === n) || {}).customer || 'order') + ' - Fixed:  ' + fixLink([n], day)), ...(nos.length > 1 ? ['   All ' + nos.length + ' orders - Fixed:  ' + fixLink(nos, day)] : []), '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
   return { sent: !!r.ok, message: r.message, orders: nos, shortages: open };
 }
 
@@ -1154,7 +1155,7 @@ const manifestRun = (() => {
     if (failed.length) { out.push('FAILED (' + failed.length + '): finish these by hand in the Hub'); for (const o of failed) out.push(line(o), ...o.result.done.map(d => '   done: ' + d), '   STOPPED: ' + (o.result.error || 'the run ended before the invoice and email')); out.push(''); }
     const notReached = run.mode === 'live' ? todo.filter(o => !o.result) : [];
     if (notReached.length) { out.push('NOT REACHED (' + notReached.length + '): the run stopped before these'); for (const o of notReached) out.push(line(o), '   was going to: ' + o.action); out.push(''); }
-    if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : ''), ...(o.shortageBlocked ? ['   When it is fixed, manifest it from here: ' + fixLink([o.orderNo], run.day)] : [])); out.push(''); }
+    if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : ''), ...(o.shortageBlocked ? ['   ORD-' + o.orderNo + ' - ' + (o.store || 'order') + ' - Fixed:  ' + fixLink([o.orderNo], run.day)] : [])); out.push(''); }
     if (!named && run.gaps && run.gaps.length) { out.push('SAMPLE ORDERS MISSING FROM THIS DAY (' + run.gaps.length + '): numbers inside the day\'s run of sample orders that are not on its calendar; schedule them in the Hub if they belong'); for (const g of run.gaps) out.push(g); out.push(''); }
     if (run.reminder) out.push('Shortage reminder: ' + run.reminder, '');
     out.push('Hub login used: ' + (run.hubLogin || cfg.erp.email || 'unknown') + '. Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
@@ -1819,6 +1820,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, data);
       }
       if (p === '/api/update/status') return send(res, 200, await updateStatus());
+      if (req.method === 'POST' && /^\/api\/update\/(apply|rollback)$/.test(p) && (manifestRun.running() || ccrsCheck.running())) return send(res, 409, { error: 'A manifest run or CCRS check is in progress. Try again when it has finished.' });
       if (req.method === 'POST' && p === '/api/update/apply') { const latest = await applyUpdate('requested from the reports page'); send(res, 200, { ok: true, restarting: true, version: latest }); return restartSoon(); }
       if (req.method === 'POST' && p === '/api/update/rollback') { const n = rollback(); send(res, 200, { ok: true, restarting: true, restored: n }); return restartSoon(); }
       if (p === '/api/open-orders') return send(res, 200, { orders: await openOrders(), fetchedAt: new Date(openCache.at).toISOString() });
