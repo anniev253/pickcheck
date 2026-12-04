@@ -261,6 +261,11 @@ picked up by the next run or by Run now.
 Rules:
 
 - An order with an unresolved gun shortage is skipped and its shortages are emailed again (one email).
+  That email, and the run summary, carry a **"shortage fixed" link** per order
+  (`/admin?fixed=<order>&day=<pickup day>`). Once the order itself is right, the link opens the admin
+  page with one button that clears the shortage on the gun's list and starts a live run for just that
+  order (`POST /api/manifest/fixed {orders, day, confirm}`). The link itself changes nothing; only
+  the button does. The bridge cannot read replies to its emails.
 - Sample orders are treated like any other order.
 - Third-party carrier (the card's driver matches a Cultivera delivery agent, e.g. Terpene Transit) or
   our own driver and vehicle (matched to Cultivera by name and plate). No match → skipped, with the reason.
@@ -295,19 +300,26 @@ with the official manifest. Sometimes that answer never comes, and someone has t
 data. Monday to Thursday at 6:00 am the bridge checks this itself. Switch and settings: `/admin` →
 **Morning CCRS manifest check**.
 
-It looks at every order on the Hub calendar from `ccrs.daysBack` (3) days ago to `ccrs.daysAhead` (4)
-days ahead whose Cultivera status is Manifested, Quarantined, Invoiced or Released. An order has its
-CCRS manifest when Cultivera shows the CCRS manifest accepted, or one of its CCRS submissions was
-accepted, or the "Official CCRS Manifest" document is on the order. For an order without one:
+It looks only at the orders the bridge's own manifest run manifested most recently: everything a live
+run (the 2:00 pm run, Run now, or a "shortage fixed" link) manifested since the check time on the
+previous Monday-to-Thursday, so Monday's check covers Thursday's run. Orders manifested by hand are not
+looked at. An order has its CCRS manifest when Cultivera shows the CCRS manifest accepted, or one of
+its CCRS submissions was accepted, or the "Official CCRS Manifest" document is on the order, or the
+office marked it as received. For an order without one:
 
 - **Re-submit** the CCRS data through the Hub (`cultivera-gateway` → `ccrsSubmitCcrs`, the same call
   as the Hub's Re-submit button), unless one of the following applies.
 - **Wait** when the last submission is recent: CCRS is probably still working on it. "Recent" follows
   CCRS's own processing times (`ccrsStats`), between 15 minutes and 4 hours.
 - **Leave for a person** when CCRS rejected the manifest (the data has to be fixed first), when the
-  CCRS contact details on the order are incomplete, when this check already re-submitted that order
-  `ccrs.maxPerOrder` (3) times, or when more than `ccrs.maxPerRun` (30) orders are missing at once
-  (that looks like a CCRS outage).
+  CCRS contact details on the order are incomplete, when the order was already re-submitted once (by
+  this check or by hand: two submissions with no answer), or when more than `ccrs.maxPerRun` (30)
+  orders are missing at once (that looks like a CCRS outage).
+
+Cultivera's record is not always right: the WSLCB sometimes emails the manifest (to `ccrs.inbox`,
+info@oleumlabs.com) and Cultivera never records it. That is why an order is re-submitted once only, and
+why `/admin` has **Mark as received**: a marked order counts as having its manifest
+(`POST /api/ccrs/received {orders, received}`).
 
 Modes (`ccrs.mode`): **preview** (the default) emails what it found and re-submits nothing; **live**
 re-submits; **off**. After a live check that re-submitted or is waiting on something, it looks again

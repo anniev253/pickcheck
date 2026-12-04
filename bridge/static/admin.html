@@ -56,6 +56,15 @@
 <div class="wrap">
   <h1>Admin</h1>
   <p class="lead">Bridge software, shortage emails, the ERP link and the daily manifest run. Pick numbers live on the <a href="/reports">Reports</a> page.</p>
+  <div class="notice" id="fxBox" style="display:none;margin:14px 0 0;border-color:#b45309;background:#fffbeb">
+    <div style="font-weight:700;font-size:16px" id="fxTitle">Shortage fixed?</div>
+    <div id="fxText" style="margin:6px 0 10px;white-space:pre-wrap;font-size:14px;line-height:1.45"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <button class="range-btn" id="fxGo">Yes, it is fixed: manifest it now</button>
+      <span class="muted" id="fxResult" style="font-size:13px"></span>
+    </div>
+    <pre id="fxLast" style="display:none;white-space:pre-wrap;font-size:12.5px;line-height:1.45;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0 0;max-height:420px;overflow:auto"></pre>
+  </div>
   <div class="notice" id="updBox" style="margin:14px 0 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
     <div style="flex:1;min-width:240px"><div style="font-weight:700">Bridge software</div><div class="muted" id="updText">Checking version…</div></div>
     <button id="updBtn" class="range-btn" style="display:none">Update now</button>
@@ -138,7 +147,7 @@
       <button class="range-btn secondary" id="ccToggle">Settings</button>
     </div>
     <div id="ccForm" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
-      <div class="muted" style="margin-bottom:8px">Monday to Thursday the bridge looks at every manifested order on the calendar (the last few days and the days ahead) and checks that the WSLCB sent back its CCRS manifest. For an order without one it re-submits the CCRS data through the Hub, the same as the Re-submit button, then looks again later and emails what arrived. It leaves alone an order whose data was only just sent, and one CCRS rejected (that needs a person). <b>Preview</b> emails what it found and re-submits nothing. <b>Live</b> re-submits.</div>
+      <div class="muted" style="margin-bottom:8px">Monday to Thursday the bridge looks at the orders its own manifest run manifested most recently (Monday covers Thursday's run) and checks that the WSLCB sent back each CCRS manifest. For an order without one it re-submits the CCRS data through the Hub, the same as the Re-submit button, then looks again later and emails what arrived. It re-submits an order once only, and leaves alone an order whose data was only just sent and one CCRS rejected (those need a person). <b>Preview</b> emails what it found and re-submits nothing. <b>Live</b> re-submits.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <select id="ccMode" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px"><option value="off">Off</option><option value="preview">Preview (re-submits nothing)</option><option value="live">Live</option></select>
         <label style="font-size:13px;display:flex;align-items:center;gap:6px">at <input id="ccTime" type="time" style="font-family:var(--sans);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px"></label>
@@ -150,6 +159,12 @@
         <button class="range-btn secondary" id="ccPreview">Check now (preview)</button>
         <button class="range-btn secondary" id="ccLive">Check now and re-submit</button>
         <span class="muted" id="ccRunResult" style="font-size:13px"></span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+        <input id="ccGot" placeholder="Manifest came by email, not in Cultivera (order numbers)" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:310px">
+        <button class="range-btn secondary" id="ccGotYes">Mark as received</button>
+        <button class="range-btn secondary" id="ccGotNo">Unmark</button>
+        <span class="muted" id="ccGotText" style="font-size:13px"></span>
       </div>
       <div id="ccLastWrap" style="display:none;margin-top:12px">
         <div style="font-weight:700;font-size:13px" id="ccLastTitle"></div>
@@ -332,6 +347,7 @@
           + (s.mode === 'off' ? 'Off.' : s.mode === 'preview' ? 'Preview: Mon to Thu at ' + at + ' it emails which manifested orders have no CCRS manifest and re-submits nothing.' : 'LIVE: Mon to Thu at ' + at + ' it re-submits the CCRS data for manifested orders with no CCRS manifest' + (s.recheckMinutes ? ', then looks again ' + s.recheckMinutes + ' minutes later.' : '.'))
           + lastTxt + (s.secondLookPending ? ' A second look is coming up.' : '');
       $('ccPreview').disabled = $('ccLive').disabled = !!s.running;
+      $('ccGotText').textContent = (s.received || []).length ? 'Marked as received: ' + s.received.map(x => 'ORD-' + x.orderNo).join(', ') : '';
       if (last && last.summary) { $('ccLastWrap').style.display = ''; $('ccLastTitle').textContent = (last.subject || 'Last check') + (last.emailed ? '  (email: ' + last.emailed + ')' : ''); $('ccLast').textContent = last.summary; }
       if (s.running && !ccPoll) ccPoll = setInterval(ccStatus, 3000);
       if (!s.running && ccPoll) { clearInterval(ccPoll); ccPoll = null; $('ccRunResult').textContent = 'Finished.'; }
@@ -354,6 +370,48 @@
   }
   $('ccPreview').onclick = () => ccRun('preview');
   $('ccLive').onclick = () => ccRun('live');
+  const ccGot = async on => {
+    const nos = ($('ccGot').value.match(/\d{3,}/g) || []);
+    if (!nos.length) { $('ccGotText').textContent = 'Type the order numbers first.'; return; }
+    try { await post('/api/ccrs/received', { orders: nos, received: on }); $('ccGot').value = ''; await ccStatus(); }
+    catch (e) { $('ccGotText').textContent = 'Could not save: ' + e.message; }
+  };
+  $('ccGotYes').onclick = () => ccGot(true);
+  $('ccGotNo').onclick = () => ccGot(false);
   ccStatus();
+
+  /* ---- "shortage fixed" link from the Not manifested email: /admin?fixed=16550,16552&day=2026-12-07 ---- */
+  (async () => {
+    const q = new URLSearchParams(location.search), nos = (q.get('fixed') || '').match(/\d{3,}/g) || [];
+    if (!nos.length) return;
+    const names = nos.map(n => 'ORD-' + n).join(', ');
+    $('fxBox').style.display = ''; $('fxBox').scrollIntoView({ block: 'start' });
+    $('fxTitle').textContent = 'Is the shortage on ' + names + ' fixed?';
+    let day = q.get('day') || '';
+    try {
+      const s = await fetch('/api/manifest/fixed?orders=' + nos.join(',') + (day ? '&day=' + encodeURIComponent(day) : ''), { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json()); if (s.error) throw new Error(s.error);
+      day = s.day || day;
+      $('fxText').textContent = s.orders.map(o => 'ORD-' + o.orderNo + (o.store ? '  ' + o.store : '') + '\n' + (o.shortages.length ? o.shortages.map(x => '   still open here: ' + x).join('\n') : '   no shortage open here any more')).join('\n')
+        + '\n\nPress the button once the order itself is right (the quantity corrected in Cultivera, or the units found). It clears the shortage here and manifests, invoices and emails ' + (nos.length > 1 ? 'these orders' : 'this order') + (day ? ' for ' + dayTxt(day) : '') + ' straight away. You get the usual result email.';
+    } catch (e) { $('fxText').textContent = 'Could not read the order: ' + e.message; }
+    $('fxGo').onclick = async () => {
+      if (!confirm('Manifest, invoice and email ' + names + ' now?\n\nThis clears the shortage on the gun\'s list and cannot be undone from here.')) return;
+      $('fxGo').disabled = true; $('fxResult').textContent = 'Starting…';
+      try {
+        await post('/api/manifest/fixed', { orders: nos, day, confirm: true });
+        $('fxResult').textContent = 'Working on it… this takes a few minutes. You can leave this page; the result is emailed.';
+        const poll = setInterval(async () => {
+          try {
+            const s = await fetch('/api/manifest/status', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json());
+            if (s.running) { $('fxResult').textContent = 'Working on it: ' + s.running.step + '…'; return; }
+            clearInterval(poll); const last = s.runs[0] || {};
+            $('fxResult').textContent = last.counts ? 'Finished: ' + last.counts.done + ' done, ' + last.counts.failed + ' failed.' : 'Finished.';
+            if (last.summary) { $('fxLast').style.display = ''; $('fxLast').textContent = last.summary; }
+            mfStatus();
+          } catch (e) {}
+        }, 4000);
+      } catch (e) { $('fxResult').textContent = 'Could not start: ' + e.message; $('fxGo').disabled = false; }
+    };
+  })();
 })();
 </script>

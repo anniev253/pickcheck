@@ -56,7 +56,7 @@ function loadConfig() {
   if (!/^(off|preview|live)$/.test(out.manifest.mode)) out.manifest.mode = 'preview';
   // Morning CCRS manifest check (Mon-Thu): re-submit CCRS data for manifested orders whose CCRS manifest never arrived.
   // mode: "preview" (default: reports what is missing, re-submits nothing), "live", or "off".
-  out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, daysBack: 3, daysAhead: 4, maxPerOrder: 3, maxPerRun: 30 }, c.ccrs || {});
+  out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, inbox: 'info@oleumlabs.com', maxPerRun: 30 }, c.ccrs || {});
   if (!/^(off|preview|live)$/.test(out.ccrs.mode)) out.ccrs.mode = 'preview';
   return out;
 }
@@ -748,7 +748,7 @@ function smtpSend(o) {
       }
       await cmd('AUTH LOGIN', [334], 'AUTH');
       await cmd(Buffer.from(o.user).toString('base64'), [334], 'AUTH (username)');
-      await cmd(Buffer.from(String(o.password || '').replace(/s+/g, '')).toString('base64'), [235], 'sign-in (Gmail needs a 16-character App Password, not the account password)');
+      await cmd(Buffer.from(String(o.password || '').replace(/\s+/g, '')).toString('base64'), [235], 'sign-in (Gmail needs a 16-character App Password, not the account password)');
       await cmd('MAIL FROM:<' + (o.from || o.user) + '>', [250]);
       for (const t of to) await cmd('RCPT TO:<' + t + '>', [250, 251]);
       await cmd('DATA', [354]);
@@ -849,7 +849,8 @@ function openShortages(days = 14) {
 
 // One email listing every open shortage on the named orders (the manifest run skips those orders). Orders with nothing
 // open are ignored. Returns { sent, message, orders, shortages }.
-async function remindShortages(orderNos, reason) {
+const fixLink = (nos, day) => (cfg.publicUrl || '').split('?')[0].replace(/\/+$/, '') + '/admin?fixed=' + nos.join(',') + (day ? '&day=' + day : '');
+async function remindShortages(orderNos, reason, day) {
   const want = new Set((Array.isArray(orderNos) ? orderNos : []).map(x => String(x).replace(/\D/g, '')).filter(Boolean));
   const open = openShortages(30).filter(x => want.has(String(x.orderNo)));
   if (!open.length) return { sent: false, message: 'nothing open on those orders', orders: [], shortages: [] };
@@ -857,7 +858,8 @@ async function remindShortages(orderNos, reason) {
   const r = await notify.send('Not manifested: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (unresolved shortage)',
     [clip(reason, 300) || 'These orders were skipped by the manifest run because a shortage reported from the gun is still open.', '',
       ...open.map(x => 'ORD-' + x.orderNo + (x.customer ? ' (' + x.customer + ')' : '') + '\n   Product:  ' + x.product + '\n   Lot:      ' + (x.lot || '') + '\n   Found ' + x.found + ' of ' + x.ordered + ' (short by ' + (x.ordered - x.found) + '), reported ' + new Date(x.at).toLocaleString() + ' by ' + (x.picker || 'the picker') + '\n'),
-      'To clear one: correct the quantity on the order (the gun picks it up on Refresh), have the picker find the units and finish the line, or press Resolve on the Shortages panel of the reports page. Then manifest the order.', '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
+      'WHEN AN ORDER IS FIXED (quantity corrected on the order, or the units found): open its link and press the button. That clears the shortage here and manifests, invoices and emails the order straight away.',
+      ...nos.map(n => '   ORD-' + n + ':  ' + fixLink([n], day)), ...(nos.length > 1 ? ['   All ' + nos.length + ' at once:  ' + fixLink(nos, day)] : []), '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
   return { sent: !!r.ok, message: r.message, orders: nos, shortages: open };
 }
 
@@ -1104,10 +1106,14 @@ const manifestRun = (() => {
   function summaryText(run) {
     const line = o => 'ORD-' + o.orderNo + '  ' + (o.store || '') + (o.city ? ' (' + o.city + ')' : '') + (o.sample ? '  [' + o.sample + ']' : '');
     const did = run.orders.filter(o => o.result && o.result.ok), failed = run.orders.filter(o => o.result && !o.result.ok);
-    const todo = run.orders.filter(o => o.action !== 'skip'), skipped = run.orders.filter(o => o.action === 'skip');
+    const named = run.only && run.only.length ? new Set(run.only) : null;
+    const todo = run.orders.filter(o => o.action !== 'skip'), skipped = run.orders.filter(o => o.action === 'skip' && (!named || named.has(o.orderNo)));
+    const others = named ? run.orders.filter(o => !named.has(o.orderNo)).length : 0, absent = named ? [...named].filter(n => !run.orders.some(o => o.orderNo === n)) : [];
     const out = [];
     if (run.mode === 'preview') out.push('PREVIEW ONLY. Nothing was manifested, invoiced or emailed to a store. This is what the run would do for the orders leaving ' + dayLabel(run.day) + '.', '');
     else out.push('Orders leaving ' + dayLabel(run.day) + '.', '');
+    if (named) out.push('This run was for ' + [...named].map(n => 'ORD-' + n).join(', ') + ' only' + (run.trigger === 'fixed' ? ' (started from the "shortage fixed" link)' : '') + '.' + (others ? ' The other ' + others + ' orders of the day were left alone.' : ''), '');
+    if (absent.length) out.push('NOT ON THE CALENDAR FOR THIS DAY: ' + absent.map(n => 'ORD-' + n).join(', ') + '. Nothing was done for ' + (absent.length > 1 ? 'them' : 'it') + '.', '');
     if (run.late) out.push('This run started late (' + run.late + '): the warehouse PC or the bridge was not running at the usual time.', '');
     if (run.error) out.push('THE RUN STOPPED: ' + run.error, '');
     for (const b of run.blockers || []) out.push('ATTENTION: ' + b, '');
@@ -1125,8 +1131,8 @@ const manifestRun = (() => {
     if (failed.length) { out.push('FAILED (' + failed.length + '): finish these by hand in the Hub'); for (const o of failed) out.push(line(o), ...o.result.done.map(d => '   done: ' + d), '   STOPPED: ' + (o.result.error || 'the run ended before the invoice and email')); out.push(''); }
     const notReached = run.mode === 'live' ? todo.filter(o => !o.result) : [];
     if (notReached.length) { out.push('NOT REACHED (' + notReached.length + '): the run stopped before these'); for (const o of notReached) out.push(line(o), '   was going to: ' + o.action); out.push(''); }
-    if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : '')); out.push(''); }
-    if (run.gaps && run.gaps.length) { out.push('SAMPLE ORDERS MISSING FROM THIS DAY (' + run.gaps.length + '): numbers inside the day\'s run of sample orders that are not on its calendar; schedule them in the Hub if they belong'); for (const g of run.gaps) out.push(g); out.push(''); }
+    if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : ''), ...(o.shortageBlocked ? ['   When it is fixed, manifest it from here: ' + fixLink([o.orderNo], run.day)] : [])); out.push(''); }
+    if (!named && run.gaps && run.gaps.length) { out.push('SAMPLE ORDERS MISSING FROM THIS DAY (' + run.gaps.length + '): numbers inside the day\'s run of sample orders that are not on its calendar; schedule them in the Hub if they belong'); for (const g of run.gaps) out.push(g); out.push(''); }
     if (run.reminder) out.push('Shortage reminder: ' + run.reminder, '');
     out.push('Hub login used: ' + (run.hubLogin || cfg.erp.email || 'unknown') + '. Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
     return out.join('\n');
@@ -1166,18 +1172,18 @@ const manifestRun = (() => {
           saveRun(rec);
         }
         const blocked = rec.orders.filter(o => o.shortageBlocked).map(o => o.orderNo);
-        if (blocked.length && !only) { busy.step = 'emailing the open shortages'; const r = await remindShortages(blocked, 'These orders were NOT manifested by the scheduled manifest run because a shortage reported from the gun is still open.'); rec.reminder = r.sent ? 'emailed again for ' + r.orders.map(n => 'ORD-' + n).join(', ') : 'NOT sent (' + r.message + ')'; }
+        if (blocked.length && !only) { busy.step = 'emailing the open shortages'; const r = await remindShortages(blocked, 'These orders were NOT manifested by the scheduled manifest run because a shortage reported from the gun is still open.', day); rec.reminder = r.sent ? 'emailed again for ' + r.orders.map(n => 'ORD-' + n).join(', ') : 'NOT sent (' + r.message + ')'; }
       }
       rec.status = 'finished';
     } catch (e) { rec.status = 'error'; rec.error = e.message; log('Manifest run stopped: ' + e.message); }
     rec.finishedAt = new Date().toISOString();
-    const n = { done: rec.orders.filter(o => o.result && o.result.ok).length, failed: rec.orders.filter(o => o.result && !o.result.ok).length, todo: rec.orders.filter(o => o.action !== 'skip').length, skipped: rec.orders.filter(o => o.action === 'skip').length };
+    const n = { done: rec.orders.filter(o => o.result && o.result.ok).length, failed: rec.orders.filter(o => o.result && !o.result.ok).length, todo: rec.orders.filter(o => o.action !== 'skip').length, skipped: rec.orders.filter(o => o.action === 'skip' && (!rec.only || rec.only.includes(o.orderNo))).length };
     rec.counts = n;
     rec.summary = summaryText(rec);                                        // also shown on the admin page
     if (opts.email !== false) {
       const subject = rec.error ? 'Manifest run for ' + dayLabel(day) + ' STOPPED: ' + clip(rec.error, 120)
         : mode === 'preview' ? 'Manifest run PREVIEW for ' + dayLabel(day) + ': would do ' + n.todo + ', skip ' + n.skipped + ' (nothing was filed)'
-        : 'Manifest run for ' + dayLabel(day) + ': ' + n.done + ' done, ' + n.failed + ' failed, ' + n.skipped + ' skipped';
+        : 'Manifest run for ' + dayLabel(day) + (rec.only ? ' (' + rec.only.map(x => 'ORD-' + x).join(', ') + ' only)' : '') + ': ' + n.done + ' done, ' + n.failed + ' failed, ' + n.skipped + ' skipped';
       rec.subject = subject;
       const r = await notify.send(subject, rec.summary);
       rec.emailed = r.ok ? 'sent' : 'not sent: ' + r.message;
@@ -1232,19 +1238,28 @@ const manifestRun = (() => {
       runs: s.runs.slice(-6).reverse().map((r, i) => ({ id: r.id, day: r.day, mode: r.mode, trigger: r.trigger, startedAt: r.startedAt, finishedAt: r.finishedAt || null, status: r.status, error: r.error || '', counts: r.counts || null, emailed: r.emailed || '', subject: r.subject || '',
         summary: i === 0 ? (r.summary || '') : undefined })) };
   }
-  return { run, plan, tick, recover, status, targetDay, running: () => !!busy };
+  // The pickup day of the latest run that had one of these orders on its list (for the "shortage fixed" link).
+  const dayOf = nos => { const want = new Set(nos.map(String)); const r = load().runs.slice().reverse().find(x => (x.orders || []).some(o => want.has(String(o.orderNo)))); return r ? r.day : ''; };
+  // The orders live runs have manifested since a moment (for the morning CCRS check), newest run first, one row per order.
+  const manifestedSince = ts => { const out = new Map();
+    for (const r of load().runs.slice().reverse()) { if (r.mode !== 'live' || !(Date.parse(r.startedAt) >= ts)) continue;
+      for (const o of r.orders || []) if (o.result && (o.result.done || []).some(d => /^manifested/.test(d)) && !out.has(String(o.orderNo))) out.set(String(o.orderNo), { orderNo: String(o.orderNo), store: o.store || '', city: o.city || '', day: r.day, manifestedAt: r.startedAt }); }
+    return [...out.values()]; };
+  return { run, plan, tick, recover, status, targetDay, dayOf, manifestedSince, running: () => !!busy };
 })();
 
 // ---------------------------------------------------------------- morning CCRS manifest check (Mon-Thu, through the Hub)
 // After an order is manifested, Cultivera uploads the manifest data to the WSLCB's CCRS, and CCRS answers with the official
 // manifest (the "Manifest Generated" email). Sometimes that answer never comes and the office has to re-submit the CCRS
-// data by hand. Each morning this looks at every manifested order on the Hub calendar from ccrs.daysBack days ago to
-// ccrs.daysAhead days ahead and, for one with no accepted CCRS manifest, re-submits the data the way the Hub's own
-// "Re-submit CCRS data" button does (cultivera-gateway ccrsSubmitCcrs). It then looks again ccrs.recheckMinutes later and
+// data by hand. Each morning this looks at the orders the bridge's own manifest run manifested most recently (since the
+// previous Mon-Thu check time, so Monday covers Thursday's run) and, for one with no accepted CCRS manifest, re-submits the
+// data the way the Hub's own "Re-submit CCRS data" button does (cultivera-gateway ccrsSubmitCcrs). It then looks again ccrs.recheckMinutes later and
 // emails what arrived. "Has its manifest" = Cultivera shows the CCRS manifest accepted, or an accepted CCRS submission, or
 // the "Official CCRS Manifest" document on the order.
 // It does not re-submit when: the last submission is recent (CCRS is probably still working on it), CCRS rejected it (the
-// data needs fixing first), the CCRS contact details are incomplete, or it already re-submitted that order ccrs.maxPerOrder times.
+// data needs fixing first), the CCRS contact details are incomplete, or the order was already re-submitted once (by anyone).
+// Cultivera's record is not always right: the WSLCB sometimes emails the manifest and Cultivera never records it. The office
+// can mark such an order as received (/api/ccrs/received), and it is then counted as having its manifest.
 const ccrsCheck = (() => {
   const FILE = path.join(DATA_DIR, 'ccrs-checks.json');
   const c = () => cfg.ccrs;
@@ -1260,8 +1275,11 @@ const ccrsCheck = (() => {
   const load = () => { try { const s = JSON.parse(fs.readFileSync(FILE, 'utf8')); return { runs: s.runs || [], orders: s.orders || {} }; } catch (e) { return { runs: [], orders: {} }; } };
   const save = s => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(s, null, 1)); } catch (e) { log('CCRS check: could not save its record: ' + e.message); } };
   const saveRun = run => { const s = load(); const i = s.runs.findIndex(r => r.id === run.id); if (i >= 0) s.runs[i] = run; else s.runs.push(run); s.runs = s.runs.slice(-30); save(s); };
-  const noteResubmit = no => { const s = load(); const o = s.orders[no] ||= { resubmits: [] }; o.resubmits.push(new Date().toISOString());
-    const cut = Date.now() - 45 * 86400000; for (const k of Object.keys(s.orders)) if (!s.orders[k].resubmits.some(x => Date.parse(x) > cut)) delete s.orders[k]; save(s); };
+  const prune = s => { const cut = Date.now() - 45 * 86400000; for (const k of Object.keys(s.orders)) { const o = s.orders[k]; if (!(o.resubmits || []).some(x => Date.parse(x) > cut) && !(o.received && Date.parse(o.received) > cut)) delete s.orders[k]; } };
+  const noteResubmit = no => { const s = load(); const o = s.orders[no] ||= {}; (o.resubmits ||= []).push(new Date().toISOString()); prune(s); save(s); };
+  // The office says the CCRS manifest for these orders arrived (by email) although Cultivera does not show it: stop flagging them.
+  const markReceived = (nos, on) => { const s = load(); for (const no of nos) { const o = s.orders[no] ||= {}; if (on) o.received = new Date().toISOString(); else delete o.received; } prune(s); save(s); return received(); };
+  const received = () => { const s = load(); return Object.keys(s.orders).filter(k => s.orders[k].received).sort().map(k => ({ orderNo: k, at: s.orders[k].received })); };
   const listBody = no => ({ Page: { Skip: 0, Take: 20, Sort: [{ field: 'DateCreated', dir: 'desc' }], HasSortInfo: true }, DateFrom: null, DateTo: null, ReportNames: [12], ManifestRef: '', Status: [], ReportTypes: [], OrderNumber: String(no), ShowUploadDisabledOnly: false });
 
   // Where one manifested order stands with CCRS. Reads only.
@@ -1290,12 +1308,14 @@ const ccrsCheck = (() => {
   }
 
   // The manifested orders on the calendar in the window, each with its CCRS standing and what to do about it.
+  // Where "most recently" starts: the check time on the last Mon-Thu before today. Monday looks back to Thursday morning,
+  // so it covers Thursday's run and anything manifested from a "shortage fixed" link since.
+  const windowStart = now => { const d = new Date(now), h = Number(c().hour) || 0, m = Number(c().minute) || 0;
+    for (let i = 1; i <= 7; i++) { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate() - i, h, m); if (x.getDay() >= 1 && x.getDay() <= 4) return x.getTime(); }
+    return now - 7 * 86400000; };
   async function survey(now = Date.now()) {
-    const today = localDay(now), days = [];
-    for (let d = -(Number(c().daysBack) || 0); d <= (Number(c().daysAhead) || 0); d++) days.push(localDay(Date.parse(today + 'T12:00:00') + d * 86400000));
-    const byNo = new Map();
-    for (const day of days) for (const o of await erp.leaving(day)) if (!byNo.has(String(o.orderNo))) byNo.set(String(o.orderNo), { orderNo: String(o.orderNo), store: o.store || '', city: o.city || '', day });
-    const all = [...byNo.values()];
+    const since = windowStart(now);
+    const all = manifestRun.manifestedSince(since);
     await pool(all, 5, async o => {
       try { const cult = await getOrder(o.orderNo, true); Object.assign(o, { id: cult.id, status: cult.released ? 'Released' : t(cult.status), cancelled: !!cult.cancelled }); if (!o.store) o.store = cult.customer || ''; }
       catch (e) { o.cultError = e.message; }
@@ -1313,12 +1333,14 @@ const ccrsCheck = (() => {
         const r = await inspect(o);
         Object.assign(o, r);
         if (r.has) { o.action = 'ok'; return; }
+        const mark = (st.orders[o.orderNo] || {}).received;
+        if (mark) { o.action = 'ok'; o.marked = true; o.how = 'marked as received by the office ' + when(mark) + ' (Cultivera does not show it)'; return; }
         const age = r.latest && r.latest.at ? (now - Date.parse(r.latest.at)) / 1000 : null;
         const tried = ((st.orders[o.orderNo] || {}).resubmits || []).length;
         o.last = r.latest ? 'last submission ' + when(r.latest.at) + ': ' + (STATUS[r.latest.status] || 'status ' + r.latest.status) : 'no CCRS submission on record';
         if (r.latest && r.latest.status === 4) { o.action = 'report'; o.reason = (r.latest.message ? 'CCRS said: "' + clip(r.latest.message, 200) + '". ' : '') + 'The data has to be fixed in Cultivera before it is sent again'; return; }
         if (age != null && age < lag) { o.action = 'wait'; o.reason = 'submitted ' + mins(age) + ' ago; CCRS is probably still working on it'; return; }
-        if (tried >= (Number(c().maxPerOrder) || 3)) { o.action = 'report'; o.reason = 'already re-submitted ' + tried + ' times by this check with no answer: look at it by hand'; return; }
+        if (r.submissions >= 2 || tried >= 1) { o.action = 'report'; o.reason = 'Already re-submitted once (' + (r.submissions || 1) + ' submissions, none answered in Cultivera), so it is not sent again. The CCRS manifest may have come by email without Cultivera recording it: look in the ' + (c().inbox || 'office') + ' inbox. If it is there, mark the order as received on /admin; if not, re-submit it by hand'; return; }
         const gaps = await contactGaps(o);
         if (gaps.length) { o.action = 'report'; o.reason = 'Cultivera will not report this manifest without ' + gaps.join(', ') + ': fill that in on the order\'s Manifest Information page, then re-submit'; return; }
         o.action = 'resubmit';
@@ -1326,7 +1348,7 @@ const ccrsCheck = (() => {
     });
     let blocked = '';
     try { const acc = await erp.access(); blocked = acc.can('ccrsSubmitCcrs') || ''; } catch (e) {}
-    return { days, lagNote, blocked, checked: manifested, notManifested: all.filter(o => !o.cultError && !o.cancelled && !/^(Manifested|Quarantined|Invoiced|Released)$/.test(o.status)).length, unreadable: all.filter(o => o.cultError).map(o => o.orderNo) };
+    return { since, lagNote, blocked, checked: manifested, changed: all.filter(o => !o.cultError && !manifested.includes(o)).map(o => 'ORD-' + o.orderNo + ' (' + (o.cancelled ? 'cancelled' : o.status || 'unknown') + ')'), unreadable: all.filter(o => o.cultError).map(o => o.orderNo) };
   }
 
   function summaryText(run) {
@@ -1336,7 +1358,9 @@ const ccrsCheck = (() => {
     if (run.followUpOf) out.push('Second look, ' + c().recheckMinutes + ' minutes after the ' + (run.trigger === 'schedule' ? 'morning ' : '') + 'check.', '');
     else if (run.mode === 'preview') out.push('PREVIEW ONLY. Nothing was re-submitted. This is what the morning CCRS check found and would do.', '');
     if (run.error) out.push('THE CHECK STOPPED: ' + run.error, '');
-    out.push('Manifested orders on the calendar from ' + dayLabel(run.days[0]) + ' to ' + dayLabel(run.days[run.days.length - 1]) + ': ' + run.orders.length + '. With their CCRS manifest: ' + ok.length + '. Without: ' + (run.orders.length - ok.length) + '.', '');
+    const sinceTxt = new Date(run.since).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    if (!run.orders.length && !run.error) out.push('The manifest run has not manifested any order since ' + sinceTxt + ', so there was nothing to check.', '');
+    else out.push('Orders the manifest run manifested since ' + sinceTxt + ': ' + run.orders.length + '. With their CCRS manifest: ' + ok.length + '. Without: ' + (run.orders.length - ok.length) + '.', '');
     if (run.blocked && todo.length) out.push('ATTENTION: re-submitting is not allowed: ' + run.blocked + '.', '');
     if (todo.length) {
       out.push(run.followUpOf ? 'STILL WITHOUT A CCRS MANIFEST (' + todo.length + ')' : run.mode === 'live' ? 'RE-SUBMITTED (' + todo.filter(o => o.result && o.result.ok).length + ' of ' + todo.length + ')' : 'WOULD RE-SUBMIT (' + todo.length + ')');
@@ -1345,8 +1369,11 @@ const ccrsCheck = (() => {
     }
     if (wait.length) { out.push('WAITING ON CCRS (' + wait.length + '): not re-submitted'); for (const o of wait) out.push(line(o), '   ' + o.reason); out.push(''); }
     if (rep.length) { out.push('NEEDS A PERSON (' + rep.length + ')'); for (const o of rep) out.push(line(o), '   ' + (o.last ? o.last + '. ' : '') + o.reason); out.push(''); }
+    const marked = run.orders.filter(o => o.marked);
+    if (marked.length) { out.push('MARKED AS RECEIVED BY THE OFFICE (' + marked.length + '): counted as having their manifest'); for (const o of marked) out.push(line(o)); out.push(''); }
     if (run.arrived && run.arrived.length) { out.push('ARRIVED SINCE THE FIRST CHECK (' + run.arrived.length + ')'); for (const o of run.arrived) out.push(line(o), '   ' + o.how); out.push(''); }
     if (run.lagNote) out.push(run.lagNote);
+    if (run.changed && run.changed.length) out.push('Not checked, because Cultivera no longer shows them as manifested: ' + run.changed.join(', ') + '.');
     if (run.unreadable && run.unreadable.length) out.push('Could not be read from Cultivera: ' + run.unreadable.map(n => 'ORD-' + n).join(', ') + '.');
     out.push('', 'Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
     return out.join('\n');
@@ -1358,14 +1385,14 @@ const ccrsCheck = (() => {
     if (!cfg.erp.enabled || !erp.configured()) throw httpError(400, 'The Hub link is off. Turn it on at /admin first.');
     const mode = opts.mode === 'live' ? 'live' : 'preview';
     const id = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
-    const rec = { id, mode, trigger: opts.trigger || 'manual', ranOn: localDay(Date.now()), startedAt: new Date().toISOString(), status: 'running', orders: [], days: [localDay(Date.now())], followUpOf: opts.followUpOf || '' };
+    const rec = { id, mode, trigger: opts.trigger || 'manual', ranOn: localDay(Date.now()), startedAt: new Date().toISOString(), status: 'running', orders: [], since: Date.now(), followUpOf: opts.followUpOf || '' };
     busy = { id, mode, startedAt: rec.startedAt, step: 'reading the orders' };
     saveRun(rec);
     log('CCRS check (' + (opts.followUpOf ? 'second look' : mode + ', ' + rec.trigger) + ') started');
     try {
       const s = await survey();
-      Object.assign(rec, { days: s.days, lagNote: s.lagNote, blocked: s.blocked, unreadable: s.unreadable });
-      const slim = o => ({ orderNo: o.orderNo, id: o.id, store: o.store, day: o.day, status: o.status, action: o.action, how: o.how || '', last: o.last || '', reason: o.reason || '' });
+      Object.assign(rec, { since: s.since, lagNote: s.lagNote, blocked: s.blocked, unreadable: s.unreadable, changed: s.changed });
+      const slim = o => ({ orderNo: o.orderNo, id: o.id, store: o.store, day: o.day, status: o.status, action: o.action, how: o.how || '', last: o.last || '', reason: o.reason || '', marked: !!o.marked });
       rec.orders = s.checked.map(slim);
       if (opts.followUpOf) {
         // second look: nothing is re-submitted; say which of the morning's missing ones have arrived
@@ -1401,7 +1428,7 @@ const ccrsCheck = (() => {
       : mode === 'live' ? 'CCRS manifests: ' + missing.length + ' missing, ' + sent + ' re-submitted' : 'CCRS manifest check PREVIEW: ' + missing.length + ' missing, would re-submit ' + would + ' (nothing was sent)';
     // a second look is worth an email when a manifest arrived, or when one that was re-submitted is still missing
     const quiet = opts.followUpOf && !rec.error && !(rec.arrived && rec.arrived.length) && !(missing.length && rec.firstResubmitted);
-    if (opts.email !== false && !quiet) { const r = await notify.send(rec.subject, rec.summary); rec.emailed = r.ok ? 'sent' : 'not sent: ' + r.message; }
+    if (opts.email !== false && !quiet && (rec.orders.length || rec.error || rec.trigger !== 'schedule')) { const r = await notify.send(rec.subject, rec.summary); rec.emailed = r.ok ? 'sent' : 'not sent: ' + r.message; }
     saveRun(rec);
     busy = null;
     log('CCRS check ' + rec.status + ': ' + rec.orders.length + ' manifested orders, ' + missing.length + ' without a CCRS manifest, ' + sent + ' re-submitted');
@@ -1426,11 +1453,11 @@ const ccrsCheck = (() => {
   }
   function status() {
     const m = c(), s = load();
-    return { mode: m.mode, hour: Number(m.hour) || 0, minute: Number(m.minute) || 0, recheckMinutes: Number(m.recheckMinutes) || 0, running: busy, secondLookPending: !!(followUp && !followUp._destroyed),
+    return { mode: m.mode, hour: Number(m.hour) || 0, minute: Number(m.minute) || 0, recheckMinutes: Number(m.recheckMinutes) || 0, received: received(), running: busy, secondLookPending: !!(followUp && !followUp._destroyed),
       hubReady: !!(cfg.erp.enabled && erp.configured()), emailReady: !!(cfg.notify.enabled && cfg.notify.to),
       runs: s.runs.slice(-6).reverse().map((r, i) => ({ id: r.id, mode: r.mode, trigger: r.trigger, startedAt: r.startedAt, finishedAt: r.finishedAt || null, status: r.status, error: r.error || '', counts: r.counts || null, emailed: r.emailed || '', subject: r.subject || '', secondLook: !!r.followUpOf, summary: i === 0 ? (r.summary || '') : undefined })) };
   }
-  return { run, tick, status, running: () => !!busy };
+  return { run, tick, status, markReceived, running: () => !!busy };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -1607,7 +1634,7 @@ const server = http.createServer(async (req, res) => {
       // ONE email listing every open shortage on the orders it names. Orders with nothing open are ignored.
       if (req.method === 'POST' && p === '/api/shortages/remind') {
         const body = await readBody(req);
-        const r = await remindShortages(body.orders, body.reason);
+        const r = await remindShortages(body.orders, body.reason, /^\d{4}-\d{2}-\d{2}$/.test(body.day || '') ? body.day : '');
         if (!r.shortages.length) return send(res, 200, { ok: true, sent: false, shortages: [] });
         return send(res, 200, { ok: r.sent, sent: r.sent, message: r.message, orders: r.orders, shortages: r.shortages });
       }
@@ -1636,6 +1663,14 @@ const server = http.createServer(async (req, res) => {
         log('CCRS check settings saved (mode ' + cfg.ccrs.mode + ', ' + cfg.ccrs.hour + ':' + pad(cfg.ccrs.minute) + ')');
         return send(res, 200, ccrsCheck.status());
       }
+      if (req.method === 'POST' && p === '/api/ccrs/received') {
+        const body = await readBody(req);
+        const nos = (Array.isArray(body.orders) ? body.orders : []).map(x => String(x).replace(/\D/g, '')).filter(x => x.length >= 3).slice(0, 60);
+        if (!nos.length) return send(res, 400, { error: 'Name at least one order number.' });
+        ccrsCheck.markReceived(nos, body.received !== false);
+        log('CCRS check: ' + nos.map(n => 'ORD-' + n).join(', ') + (body.received !== false ? ' marked as received by the office' : ' no longer marked as received'));
+        return send(res, 200, ccrsCheck.status());
+      }
       if (req.method === 'POST' && p === '/api/ccrs/run') {
         const body = await readBody(req);
         const mode = body.mode === 'live' ? 'live' : 'preview';
@@ -1644,6 +1679,25 @@ const server = http.createServer(async (req, res) => {
         if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on above first.' });
         ccrsCheck.run({ mode, trigger: 'manual', only: Array.isArray(body.orders) ? body.orders.slice(0, 60) : null }).catch(e => log('CCRS check: ' + e.message));
         return send(res, 200, { ok: true, started: true, mode });
+      }
+      // "Shortage fixed" (the link in the Not manifested email): what is open on the named orders, and the button behind it,
+      // which clears those shortages and starts a live manifest run for just those orders.
+      if (p === '/api/manifest/fixed') {
+        const body = isGet ? { orders: (url.searchParams.get('orders') || '').split(','), day: url.searchParams.get('day') || '' } : await readBody(req);
+        const nos = [...new Set((Array.isArray(body.orders) ? body.orders : []).map(x => String(x).replace(/\D/g, '')).filter(x => x.length >= 3))].slice(0, 20);
+        if (!nos.length) return send(res, 400, { error: 'Name at least one order number.' });
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(body.day || '') ? body.day : manifestRun.dayOf(nos);
+        const open = openShortages(60).filter(x => nos.includes(String(x.orderNo)));
+        if (isGet) return send(res, 200, { day, running: manifestRun.running(), orders: nos.map(no => ({ orderNo: no, store: (open.find(x => String(x.orderNo) === no) || {}).customer || '', shortages: open.filter(x => String(x.orderNo) === no).map(x => x.product + ': found ' + x.found + ' of ' + x.ordered) })) });
+        if (req.method !== 'POST') return send(res, 405, { error: 'Use POST.' });
+        if (body.confirm !== true) return send(res, 400, { error: 'This needs "confirm": true.' });
+        if (!day) return send(res, 400, { error: 'The pickup day of ' + nos.map(n => 'ORD-' + n).join(', ') + ' is not known here. Use Run now with the pickup day instead.' });
+        if (manifestRun.running()) return send(res, 409, { error: 'A manifest run is already in progress. Try again when it has finished.' });
+        if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on above first.' });
+        if (open.length) appendEvents(open.map(x => ({ ts: Date.now(), picker: 'office', orderNo: x.orderNo, customer: x.customer, event: 'line_unshort', product: x.product, lot: x.lot, before: x.found, after: x.found, target: x.ordered, detail: 'resolved: the office said the order is fixed (manifest link)' })));
+        log('Shortage fixed link: ' + nos.map(n => 'ORD-' + n).join(', ') + ' (' + open.length + ' shortage' + (open.length === 1 ? '' : 's') + ' cleared), manifesting for ' + day);
+        manifestRun.run({ day, mode: 'live', trigger: 'fixed', only: nos }).catch(e => log('Manifest run: ' + e.message));
+        return send(res, 200, { ok: true, started: true, day, cleared: open.length });
       }
       if (req.method === 'POST' && p === '/api/manifest/run') {
         const body = await readBody(req);
@@ -1670,7 +1724,7 @@ const server = http.createServer(async (req, res) => {
         const patch = { notify: {} };
         for (const k of ['host', 'user', 'from', 'to']) if (typeof body[k] === 'string') patch.notify[k] = body[k].trim();
         if (body.port) patch.notify.port = Number(body.port) || 465;
-        if (typeof body.password === 'string' && body.password.trim()) patch.notify.password = body.password.replace(/s+/g, ''); // Google shows app passwords as 'abcd efgh ijkl mnop'; the spaces are not part of it
+        if (typeof body.password === 'string' && body.password.trim()) patch.notify.password = body.password.replace(/\s+/g, ''); // Google shows app passwords as 'abcd efgh ijkl mnop'; the spaces are not part of it
         if (typeof body.enabled === 'boolean') patch.notify.enabled = body.enabled;
         saveConfigPatch(patch); Object.assign(cfg.notify, patch.notify);
         log('Email settings saved (' + (cfg.notify.enabled ? 'enabled' : 'disabled') + ', to ' + (cfg.notify.to || 'nobody') + ')');
