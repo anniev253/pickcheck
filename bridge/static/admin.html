@@ -121,6 +121,7 @@
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
         <label style="font-size:13px;display:flex;align-items:center;gap:6px">Pickup day <input id="mfDay" type="date" style="font-family:var(--sans);font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:8px"></label>
+        <input id="mfOnly" placeholder="Only these orders (optional, e.g. 16543 16546)" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:290px">
         <button class="range-btn secondary" id="mfPreview">Preview now</button>
         <button class="range-btn secondary" id="mfLive">Run now (live)</button>
         <span class="muted" id="mfRunResult" style="font-size:13px"></span>
@@ -282,9 +283,10 @@
   async function mfRun(mode) {
     const day = $('mfDay').value;
     if (!day) { $('mfRunResult').textContent = 'Pick the pickup day first.'; return; }
-    if (mode === 'live' && !confirm('Run the manifest run LIVE now for the orders leaving ' + dayTxt(day) + '?\n\nIt will manifest, invoice and email the stores for every order that is ready. This cannot be undone from here.')) return;
+    const only = ($('mfOnly').value.match(/\d{3,}/g) || []);
+    if (mode === 'live' && !confirm('Run the manifest run LIVE now for the orders leaving ' + dayTxt(day) + '?\n\nIt will manifest, invoice and email the stores for ' + (only.length ? 'ONLY ' + only.map(n => 'ORD-' + n).join(', ') + ', if ready' : 'every order that is ready') + '. This cannot be undone from here.')) return;
     $('mfRunResult').textContent = 'Starting…';
-    try { await post('/api/manifest/run', { mode, day, confirm: mode === 'live' }); $('mfRunResult').textContent = mode === 'live' ? 'Running…' : 'Checking the orders…'; await mfStatus(); }
+    try { await post('/api/manifest/run', { mode, day, confirm: mode === 'live', orders: only }); $('mfRunResult').textContent = mode === 'live' ? 'Running…' : 'Checking the orders…'; await mfStatus(); }
     catch (e) { $('mfRunResult').textContent = 'Could not start: ' + e.message; }
   }
   $('mfPreview').onclick = () => mfRun('preview');

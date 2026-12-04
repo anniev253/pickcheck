@@ -47,7 +47,12 @@ function loadConfig() {
   out.notify = Object.assign({ enabled: false, host: 'smtp.gmail.com', port: 465, user: '', password: '', from: '', to: '' }, c.notify || {});
   // Daily manifest run (Mon-Thu): manifest, invoice and email the next pickup day's orders through the Hub.
   // mode: "preview" (default: emails what it WOULD do and files nothing), "live", or "off".
-  out.manifest = Object.assign({ mode: 'preview', hour: 14, minute: 0, departure: '08:00', arrival: '17:00', fallbackEmail: 'info@oleumlabs.com' }, c.manifest || {});
+  // Times follow the office routines: regular orders leave 08:00 and arrive 17:00 on the card's delivery date; sample orders
+  // use 10:00 for both, and a sample card with no delivery date arrives sampleArrivalDays after the pickup day.
+  // vehicles: the usual Cultivera vehicle id of an in-house driver, used only when the delivery card has no vehicle.
+  out.manifest = Object.assign({ mode: 'preview', hour: 14, minute: 0, departure: '08:00', arrival: '17:00', sampleDeparture: '10:00', sampleArrival: '10:00', sampleArrivalDays: 7,
+    fallbackEmail: 'info@oleumlabs.com', fallbackPhone: '0000000000',
+    vehicles: { 'justin marsh': 18, 'nate park': 27, 'mariah kerrihard': 33, 'maleah gregg': 5, 'brian matlock': 6 } }, c.manifest || {});
   if (!/^(off|preview|live)$/.test(out.manifest.mode)) out.manifest.mode = 'preview';
   return out;
 }
@@ -896,7 +901,12 @@ const manifestRun = (() => {
     if (agents.length === 1) return { type: '3', agentId: agents[0].Id, label: 'third-party agent ' + t(agents[0].TradeName || agents[0].Name) };
     if (!drivers.length) return { error: 'the driver "' + o.driver + '" is not an active driver or delivery agent in Cultivera' };
     if (drivers.length > 1) return { error: 'the driver "' + o.driver + '" matches more than one Cultivera driver (' + drivers.map(x => t(x.Name)).join(', ') + ')' };
-    if (!o.vehicle) return { error: 'in-house driver ' + o.driver + ' has no vehicle on the delivery' };
+    if (!o.vehicle) {                                                // no vehicle on the card: the driver's usual vehicle
+      const usual = Object.entries(c().vehicles || {}).find(([name]) => norm(name) === norm(drivers[0].Name));
+      const v = usual && lists.vehicles.find(x => String(x.Id) === String(usual[1]));
+      if (!v) return { error: 'in-house driver ' + o.driver + ' has no vehicle on the delivery' + (usual ? ', and the usual vehicle (id ' + usual[1] + ') is not an active vehicle in Cultivera' : ', and no usual vehicle is set for that driver') };
+      return { type: '1', driverId: drivers[0].Id, vehicleId: v.Id, label: 'our driver ' + t(drivers[0].Name) + ', vehicle ' + (t(v.Nickname) || t(v.PlateNo)) + (t(v.PlateNo) ? ' (' + t(v.PlateNo) + ')' : '') + ' [no vehicle on the card: the usual one for this driver]' };
+    }
     const vt = norm(o.vehicle), first = norm(String(o.vehicle).split(/[·|,]/)[0]);
     let vehicles = lists.vehicles.filter(v => { const p = norm(v.PlateNo); return p.length >= 4 && vt.includes(p); });
     if (!vehicles.length) vehicles = lists.vehicles.filter(v => { const n = norm(v.Nickname); return n.length >= 3 && (n === vt || n === first); });
@@ -925,10 +935,8 @@ const manifestRun = (() => {
       model.DestinationLicenseeEmailAddress = c().fallbackEmail;
     }
     if (!model.DestinationLicenseePhone) {
-      const withPhone = (Array.isArray(cc.DestinationContacts) ? cc.DestinationContacts : []).find(x => t(x.Phone));
-      if (!withPhone) return 'the store has no phone number on its CCRS information and none on its contacts (add one on Cultivera\'s Manifest Information page)';
-      model.DestinationLicenseePhone = t(withPhone.Phone); gaps.push('the CCRS store phone is blank');
-      notes.push('CCRS store phone was blank: ' + model.DestinationLicenseePhone + ' entered from the store contact' + (t(withPhone.ContactName) ? ' ' + t(withPhone.ContactName) : ''));
+      model.DestinationLicenseePhone = c().fallbackPhone; gaps.push('the CCRS store phone is blank');
+      notes.push('CCRS store phone was blank: ' + c().fallbackPhone + ' entered (fix the store record)');
     }
     if (notes.length) o.ccrsFill = { model, notes, gaps };
     return null;
@@ -967,9 +975,11 @@ const manifestRun = (() => {
       if (o.shortages.length) { skip('unresolved shortage', { shortageBlocked: true }); continue; }
       if (steps.includes('manifest')) {
         if (!o.driver || /needs driver/i.test(o.driver)) { skip('no driver on the delivery'); continue; }
+        const isSample = o.sample === 'sample order';
+        if (!o.delivers && isSample) { o.delivers = localDay(Date.parse(day + 'T12:00:00') + (Number(c().sampleArrivalDays) || 7) * 86400000); o.deliversAssumed = true; }
         if (!o.delivers) { skip('no delivery date on the delivery'); continue; }
         if (o.delivers < day) { skip('the delivery date ' + o.delivers + ' is before the pickup day'); continue; }
-        o.departure = day + 'T' + c().departure + ':00'; o.arrival = o.delivers + 'T' + c().arrival + ':00';
+        o.departure = day + 'T' + (isSample ? c().sampleDeparture : c().departure) + ':00'; o.arrival = o.delivers + 'T' + (isSample ? c().sampleArrival : c().arrival) + ':00';
         if (!(Date.parse(o.departure) > now)) { skip('the pickup time ' + o.departure.replace('T', ' ').slice(0, 16) + ' has already passed (Cultivera needs a departure in the future)'); continue; }
         if (Date.parse(o.arrival) < Date.parse(o.departure)) { skip('the arrival time would be before the departure'); continue; }
         o.route = 'Oleum Labs to ' + (o.store || 'the store') + (o.city ? ', ' + o.city : '') + ' by the most direct route';
@@ -997,7 +1007,25 @@ const manifestRun = (() => {
       if (noManifest) blockers.push('Manifesting is not allowed: ' + noManifest + '.');
       if (noCcrs) blockers.push('A blank CCRS store contact cannot be filled in: saving CCRS contact details is ' + noCcrs + '. Until that is turned on, an order with a blank CCRS contact is skipped.');
     }
-    return { day, hubLogin: acc ? acc.email + ' (' + (acc.role || 'no role') + ')' : '', blockers, orders };
+    // Sample orders are entered in a run of consecutive numbers, and the Hub calendar has been seen to miss some of them.
+    // A number missing inside the day's sample run that Cultivera says is a live sample order is pointed out (never added).
+    const gaps = [];
+    const sampleNos = orders.filter(o => o.sample === 'sample order').map(o => Number(o.orderNo)).sort((a, b) => a - b);
+    if (sampleNos.length >= 2) {
+      const have = new Set(orders.map(o => Number(o.orderNo))), missing = [];
+      for (let n = sampleNos[0] + 1; n < sampleNos[sampleNos.length - 1]; n++) if (!have.has(n)) missing.push(n);
+      await pool(missing.slice(0, 25), 4, async n => {
+        try {
+          const cult = await getOrder(n);
+          if (cult.cancelled || cult.released || !cult.lines.length || !cult.lines.every(l => l.sample)) return;
+          const row = await erp.readDelivery(n).catch(() => undefined);
+          const where = row === undefined ? 'could not be looked up on the Hub calendar' : !row ? 'is not on the Hub calendar at all' : String(row.scheduled_date || '').slice(0, 10) ? 'is on the Hub calendar for ' + String(row.scheduled_date).slice(0, 10) + ', not this day' : 'is on the Hub calendar with no pickup day';
+          gaps.push({ n, text: 'ORD-' + n + '  ' + (cult.customer || '') + ': a sample order (' + (cult.status || 'status unknown') + ' in Cultivera) that ' + where });
+        } catch (e) {}
+      });
+      if (missing.length > 25) gaps.push({ n: Infinity, text: (missing.length - 25) + ' more missing numbers were not checked' });
+    }
+    return { day, hubLogin: acc ? acc.email + ' (' + (acc.role || 'no role') + ')' : '', blockers, orders, gaps: gaps.sort((a, b) => a.n - b.n).map(g => g.text) };
   }
 
   // The live steps for one planned order, in two phases, the way the office does a batch: 'manifest' for every order first,
@@ -1084,7 +1112,7 @@ const manifestRun = (() => {
       out.push('WOULD DO (' + todo.length + ')');
       for (const o of todo) {
         out.push(line(o), '   ' + o.action + (o.status ? '   (now ' + o.status + ')' : ''));
-        if (o.transport) out.push('   ' + o.transport.label + '; leaves ' + o.departure.replace('T', ' ').slice(0, 16) + ', arrives ' + o.arrival.replace('T', ' ').slice(0, 16), '   route: ' + o.route + (o.routeSaved ? '  (already saved on the order)' : ''));
+        if (o.transport) out.push('   ' + o.transport.label + '; leaves ' + o.departure.replace('T', ' ').slice(0, 16) + ', arrives ' + o.arrival.replace('T', ' ').slice(0, 16) + (o.deliversAssumed ? ' (no delivery date on the card: pickup day + ' + (Number(c().sampleArrivalDays) || 7) + ' days)' : ''),'   route: ' + o.route + (o.routeSaved ? '  (already saved on the order)' : ''));
         if (o.ccrsFill) for (const n of o.ccrsFill.notes) out.push('   ' + n.replace(/ entered/, ' would be entered'));
       }
       out.push('');
@@ -1094,6 +1122,7 @@ const manifestRun = (() => {
     const notReached = run.mode === 'live' ? todo.filter(o => !o.result) : [];
     if (notReached.length) { out.push('NOT REACHED (' + notReached.length + '): the run stopped before these'); for (const o of notReached) out.push(line(o), '   was going to: ' + o.action); out.push(''); }
     if (skipped.length) { out.push('SKIPPED (' + skipped.length + ')'); for (const o of skipped) out.push(line(o), '   ' + o.reason + (o.shortages && o.shortages.length ? ': ' + o.shortages.join('; ') : '')); out.push(''); }
+    if (run.gaps && run.gaps.length) { out.push('SAMPLE ORDERS MISSING FROM THIS DAY (' + run.gaps.length + '): numbers inside the day\'s run of sample orders that are not on its calendar; schedule them in the Hub if they belong'); for (const g of run.gaps) out.push(g); out.push(''); }
     if (run.reminder) out.push('Shortage reminder: ' + run.reminder, '');
     out.push('Hub login used: ' + (run.hubLogin || cfg.erp.email || 'unknown') + '. Settings and the on/off switch: ' + (cfg.publicUrl || '').replace(/\/+$/, '') + '/admin', '', '— Oleum Orders (Pick Check bridge)');
     return out.join('\n');
@@ -1113,7 +1142,10 @@ const manifestRun = (() => {
     log('Manifest run (' + mode + ', ' + rec.trigger + ') for ' + day + ' started');
     try {
       const p = await plan(day);
-      rec.orders = p.orders; rec.blockers = p.blockers; rec.hubLogin = p.hubLogin;
+      rec.orders = p.orders; rec.blockers = p.blockers; rec.hubLogin = p.hubLogin; rec.gaps = p.gaps;
+      // "only": a run limited to the named orders (a watched first run does one order before the rest)
+      const only = Array.isArray(opts.only) && opts.only.length ? new Set(opts.only.map(x => String(x).replace(/\D/g, '')).filter(Boolean)) : null;
+      if (only) { rec.only = [...only]; for (const o of rec.orders) if (o.action !== 'skip' && !only.has(o.orderNo)) Object.assign(o, { action: 'skip', reason: 'left out on purpose: this run was limited to ' + [...only].map(n => 'ORD-' + n).join(', '), steps: [] }); }
       if (mode === 'live') {
         const todo = rec.orders.filter(x => x.action !== 'skip');
         const step = async (o, phase) => {                                       // one order at a time, like the office does
@@ -1130,7 +1162,7 @@ const manifestRun = (() => {
           saveRun(rec);
         }
         const blocked = rec.orders.filter(o => o.shortageBlocked).map(o => o.orderNo);
-        if (blocked.length) { busy.step = 'emailing the open shortages'; const r = await remindShortages(blocked, 'These orders were NOT manifested by the scheduled manifest run because a shortage reported from the gun is still open.'); rec.reminder = r.sent ? 'emailed again for ' + r.orders.map(n => 'ORD-' + n).join(', ') : 'NOT sent (' + r.message + ')'; }
+        if (blocked.length && !only) { busy.step = 'emailing the open shortages'; const r = await remindShortages(blocked, 'These orders were NOT manifested by the scheduled manifest run because a shortage reported from the gun is still open.'); rec.reminder = r.sent ? 'emailed again for ' + r.orders.map(n => 'ORD-' + n).join(', ') : 'NOT sent (' + r.message + ')'; }
       }
       rec.status = 'finished';
     } catch (e) { rec.status = 'error'; rec.error = e.message; log('Manifest run stopped: ' + e.message); }
@@ -1398,7 +1430,7 @@ const server = http.createServer(async (req, res) => {
         const day = /^\d{4}-\d{2}-\d{2}$/.test(body.day || '') ? body.day : manifestRun.targetDay();
         if (!day) return send(res, 400, { error: 'There is no manifest run on Friday, Saturday or Sunday. Pick the pickup day to run one anyway.' });
         if (!cfg.erp.enabled || !erp.configured()) return send(res, 400, { error: 'The Hub link is off. Turn it on above first.' });
-        manifestRun.run({ day, mode, trigger: 'manual' }).catch(e => log('Manifest run: ' + e.message));
+        manifestRun.run({ day, mode, trigger: 'manual', only: Array.isArray(body.orders) ? body.orders.slice(0, 60) : null }).catch(e => log('Manifest run: ' + e.message));
         return send(res, 200, { ok: true, started: true, day, mode });
       }
       if (req.method === 'POST' && p === '/api/shortages/resolve') {                 // office clears a shortage from the reports page

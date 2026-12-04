@@ -264,11 +264,18 @@ Rules:
 - Sample orders are treated like any other order.
 - Third-party carrier (the card's driver matches a Cultivera delivery agent, e.g. Terpene Transit) or
   our own driver and vehicle (matched to Cultivera by name and plate). No match → skipped, with the reason.
-- Departure is the pickup day at 08:00, arrival the card's delivery date at 17:00
-  (`manifest.departure`, `manifest.arrival`). Route: the one saved on the order, else
+- Regular orders: departure is the pickup day at 08:00, arrival the card's delivery date at 17:00
+  (`manifest.departure`, `manifest.arrival`). Sample orders (every line a sample): 10:00 for both
+  (`manifest.sampleDeparture`, `manifest.sampleArrival`), and a sample card with no delivery date
+  arrives 7 days after the pickup day (`manifest.sampleArrivalDays`).
+- An in-house driver whose card has no vehicle gets that driver's usual vehicle (`manifest.vehicles`,
+  driver name to Cultivera vehicle id), provided it is still an active vehicle.
+- Sample order numbers missing inside the day's run of sample orders are listed in the summary (never added).
+- "Run now" can be limited to named orders (`orders` in the API, "Only these orders" on /admin). Route: the one saved on the order, else
   "Oleum Labs to <store>, <city> by the most direct route".
 - CCRS contact: a blank or invalid store email is filled with `manifest.fallbackEmail`
-  (info@oleumlabs.com) before manifesting; a blank store phone is taken from the store's contacts.
+  (info@oleumlabs.com) before manifesting; a blank store phone is filled with `manifest.fallbackPhone`
+  (0000000000). Both are noted in the summary so the store record can be fixed.
   This needs the Hub switch `ccrsUpdateCcrsInfo` (table `cultivera_endpoint_flags`) to be on; while it
   is off, an order with a blank CCRS contact is skipped and the summary says so.
 - The invoice email goes to every contact of the store with the manifest, COAs and WCIA link; a store
