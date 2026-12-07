@@ -363,6 +363,56 @@ function readEvents(from, to) {
   return out;
 }
 
+// Everything on file about one order, for the search box on the reports page. q is an order number, or part of a store
+// name (then the matching orders are listed, newest first, and a single match is opened straight away). Reads every day's
+// log, but only parses the days whose file mentions the search text.
+function orderLog(q) {
+  q = String(q || '').trim();
+  const digits = q.replace(/^ord\s*-?\s*/i, '');
+  const byNumber = /^\d{3,}$/.test(digits), needle = (byNumber ? digits : q).toLowerCase();
+  if (needle.length < 2) return { query: q, orders: [] };
+  const hits = [];
+  if (fs.existsSync(DATA_DIR)) for (const f of fs.readdirSync(DATA_DIR).sort()) {
+    if (!/^picks-\d{4}-\d{2}-\d{2}\.csv$/.test(f)) continue;
+    const text = fs.readFileSync(path.join(DATA_DIR, f), 'utf8');
+    if (!text.toLowerCase().includes(needle)) continue;
+    const rows = parseCsv(text), hdr = rows.shift() || [];
+    for (const r of rows) {
+      if (r.length < 5) continue;
+      const o = {}; hdr.forEach((h, i) => { o[h] = r[i] == null ? '' : r[i]; });
+      if (byNumber ? String(o.orderNo) !== digits : !String(o.customer || '').toLowerCase().includes(needle)) continue;
+      o.before = num(o.before); o.after = num(o.after); o.target = num(o.target);
+      hits.push(o);
+    }
+  }
+  const nos = [...new Set(hits.map(e => String(e.orderNo)).filter(Boolean))];
+  const orders = nos.map(no => { const ev = hits.filter(e => String(e.orderNo) === no); return { orderNo: no, customer: (ev.find(e => e.customer) || {}).customer || '', first: ev[0].timestamp, last: ev[ev.length - 1].timestamp, events: ev.length }; })
+    .sort((a, b) => String(b.last).localeCompare(String(a.last)));
+  if (nos.length !== 1) return { query: q, orders: orders.slice(0, 60) };
+  // One order. A store-name search only collected the rows that carry the store name, so read the order again by number.
+  if (!byNumber) return orderLog(nos[0]);
+  const events = hits.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+  // Per line: how its quantity was confirmed. A count typed in with no label scanned is the one to look at.
+  const lines = new Map();
+  for (const e of events) {
+    if (!e.product || !/^(scan_ok|count_set|line_short|line_unshort|line_reset)$/.test(e.event)) continue;
+    const k = e.product + '|' + e.lot;
+    const l = lines.get(k) || { product: e.product, lot: e.lot, target: 0, scans: 0, firstAt: e.timestamp, lastAt: e.timestamp, picker: e.picker, counted: null, short: null, notes: [] };
+    lines.set(k, l); l.lastAt = e.timestamp; if (e.target) l.target = e.target; if (e.picker && e.picker !== 'office' && e.picker !== 'bridge') l.picker = e.picker;
+    if (e.event === 'scan_ok') l.scans++;
+    else if (e.event === 'count_set') l.counted = { at: e.timestamp, from: e.before, to: e.after, scansBefore: l.scans };
+    else if (e.event === 'line_short') l.short = { at: e.timestamp, found: e.before, of: e.target };
+    else if (e.event === 'line_unshort') { l.short = null; l.notes.push(e.picker === 'office' ? 'shortage cleared by the office' : 'units found later'); }
+    else if (e.event === 'line_reset') { l.scans = 0; l.counted = null; l.short = null; l.notes.push('line reset'); }
+  }
+  for (const l of lines.values()) {
+    l.how = l.short ? 'declared short' : l.counted ? (l.counted.scansBefore ? 'label scanned, then count typed' : 'count typed, NO label scanned') : l.scans ? 'every unit scanned' : 'no pick recorded';
+    l.flag = !l.short && !!l.counted && !l.counted.scansBefore;
+    l.at = l.counted ? l.counted.at : l.short ? l.short.at : l.lastAt;
+  }
+  return { query: q, orders, order: { orderNo: digits, customer: orders[0].customer, first: orders[0].first, last: orders[0].last }, lines: [...lines.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))), events };
+}
+
 function buildStats(events) {
   const days = {}, orders = {};
   const dayRec = d => days[d] ||= { day: d, ordersStarted: new Set(), ordersVerified: new Set(), units: 0, scans: 0, rejected: 0, counts: 0, shorts: 0 };
@@ -1829,6 +1879,7 @@ const server = http.createServer(async (req, res) => {
         log('Lot lookup ' + m[1].slice(-6) + ' -> ' + matches.map(x => x.orderNo).join(', ') || 'no match');
         return send(res, 200, { matches });
       }
+      if (p === '/api/order-log') return send(res, 200, orderLog(url.searchParams.get('q')));
       if (p === '/api/search') {
         const q = (url.searchParams.get('q') || '').trim();
         if (q.length < 2) return send(res, 200, []);

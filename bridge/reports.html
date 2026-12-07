@@ -49,6 +49,16 @@
 <div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Reports</span><nav style="margin-left:auto;display:flex;gap:16px"><a href="/reports" style="margin-left:0;color:#fff;border-bottom:2px solid var(--gold-400);padding-bottom:2px">Reports</a><a href="/admin" style="margin-left:0">Admin</a><a href="/" style="margin-left:0">Pick app</a></nav></div>
 <div class="wrap">
   <h1>Pick reports</h1>
+  <div class="notice" id="olBox" style="margin:10px 0 0">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <div style="font-weight:700">Find an order</div>
+      <input id="olQ" placeholder="Order number or store name" autocomplete="off" style="font-family:var(--sans);font-size:14px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;min-width:240px;flex:1;max-width:360px">
+      <button class="range-btn" id="olGo">Search</button>
+      <button class="range-btn secondary" id="olClose" style="display:none">Close</button>
+      <span class="muted" id="olMsg" style="font-size:13px">Every pick and action on an order, from any date.</span>
+    </div>
+    <div id="olOut" style="display:none;margin-top:12px"></div>
+  </div>
   <div class="notice" id="shortBox" style="margin:10px 0 0;display:none">
     <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><div style="flex:1;min-width:240px"><div style="font-weight:700">Shortages reported from the gun</div><div class="muted" id="shortText"></div></div></div>
     <div class="tablewrap" style="margin-top:10px"><table id="shortTable"></table></div>
@@ -111,13 +121,13 @@
     const pill = s => '<span class="pill ' + (s === 'verified' ? 'ok' : s === 'in progress' || s === 'finished short' ? 'warn' : s === 'cleared' ? '' : 'err') + '">' + esc(s) + '</span>';
     $('orders').innerHTML = stats.orders.length
       ? '<tr><th>Order</th><th>Customer</th><th>Picker</th><th>Started</th><th>Finished</th><th class="n">Minutes</th><th class="n">Lines</th><th class="n">Units / target</th><th class="n">Rejected</th><th>Status</th></tr>' +
-        stats.orders.map(o => '<tr><td>ORD-' + esc(o.orderNo) + '</td><td>' + esc(o.customer) + '</td><td>' + esc(o.picker) + '</td><td>' + fmtTime(o.first) + '</td><td>' + (o.finished ? fmtTime(o.finished) : '—') + '</td><td class="n">' + (o.minutes == null ? '—' : o.minutes) + '</td><td class="n">' + o.lines + '</td><td class="n">' + o.units + ' / ' + o.targetUnits + '</td><td class="n">' + o.rejected + '</td><td>' + pill(o.status) + '</td></tr>').join('')
+        stats.orders.map(o => '<tr><td><a href="#" data-order="' + esc(o.orderNo) + '" title="Everything on this order">ORD-' + esc(o.orderNo) + '</a></td><td>' + esc(o.customer) + '</td><td>' + esc(o.picker) + '</td><td>' + fmtTime(o.first) + '</td><td>' + (o.finished ? fmtTime(o.finished) : '—') + '</td><td class="n">' + (o.minutes == null ? '—' : o.minutes) + '</td><td class="n">' + o.lines + '</td><td class="n">' + o.units + ' / ' + o.targetUnits + '</td><td class="n">' + o.rejected + '</td><td>' + pill(o.status) + '</td></tr>').join('')
       : '<tr><td class="empty">No orders in this range.</td></tr>';
 
     const evs = picks.events.slice(-300).reverse();
     $('events').innerHTML = evs.length
       ? '<tr><th>Time</th><th>Picker</th><th>Order</th><th>Event</th><th>Product</th><th>Lot</th><th class="n">Before → after / target</th><th>Detail</th></tr>' +
-        evs.map(e => '<tr><td>' + fmtTime(e.timestamp) + '</td><td>' + esc(e.picker) + '</td><td>' + (e.orderNo ? 'ORD-' + esc(e.orderNo) : '') + '</td><td class="ev-' + esc(e.event) + '">' + esc(e.event) + '</td><td>' + esc(e.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(e.lot) + '</td><td class="n">' + (e.event === 'order_loaded' || e.event === 'order_refreshed' ? e.before + ' lines / ' + e.target + ' units' : (e.event === 'order_verified' || e.event === 'order_issues') ? e.before + ' / ' + e.target + ' units · ' + e.after + ' lines OK' : (e.target ? e.before + ' → ' + e.after + ' / ' + e.target : '')) + '</td><td class="muted">' + esc(e.detail) + '</td></tr>').join('')
+        evs.map(e => '<tr><td>' + fmtTime(e.timestamp) + '</td><td>' + esc(e.picker) + '</td><td>' + (e.orderNo ? '<a href="#" data-order="' + esc(e.orderNo) + '">ORD-' + esc(e.orderNo) + '</a>' : '') + '</td><td class="ev-' + esc(e.event) + '">' + esc(e.event) + '</td><td>' + esc(e.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(e.lot) + '</td><td class="n">' + (e.event === 'order_loaded' || e.event === 'order_refreshed' ? e.before + ' lines / ' + e.target + ' units' : (e.event === 'order_verified' || e.event === 'order_issues') ? e.before + ' / ' + e.target + ' units · ' + e.after + ' lines OK' : (e.target ? e.before + ' → ' + e.after + ' / ' + e.target : '')) + '</td><td class="muted">' + esc(e.detail) + '</td></tr>').join('')
       : '<tr><td class="empty">No events in this range.</td></tr>';
   }
 
@@ -133,6 +143,67 @@
   setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 30000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - lastRefreshed > 5000) refresh(); });
   stamp();
+
+  /* ---- find an order: every pick and action on it, from any date ---- */
+  const EVENT_NAMES = { order_loaded: 'Order opened on the gun', order_refreshed: 'Refreshed from Cultivera', scan_ok: 'Scanned', scan_rejected: 'Scan rejected', count_set: 'Count typed in',
+    line_short: 'Declared short', line_unshort: 'Shortage cleared', line_reset: 'Line reset', order_complete: 'Every line done', order_verified: 'Order verified', order_short: 'Finished short',
+    order_issues: 'Finished with issues', order_cleared: 'Order cleared from the gun', erp_marked: 'Marked picked in the Hub', erp_failed: 'Hub update failed', email_sent: 'Email sent', email_failed: 'Email failed',
+    manifest_done: 'Manifest run', manifest_failed: 'Manifest run stopped', ccrs_resubmitted: 'CCRS data re-submitted', ccrs_resubmit_failed: 'CCRS re-submit failed' };
+  const fmtWhenLong = s => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }); };
+  const fmtClock = s => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); };
+  let olData = null;
+  function olRender() {
+    const d = olData, out = $('olOut');
+    if (!d) { out.style.display = 'none'; $('olClose').style.display = 'none'; return; }
+    out.style.display = ''; $('olClose').style.display = '';
+    if (!d.order) {
+      $('olMsg').textContent = d.orders.length ? d.orders.length + ' orders match. Pick one.' : 'Nothing on file for "' + d.query + '". The log starts when the gun first opened the order.';
+      out.innerHTML = d.orders.length ? '<div class="tablewrap"><table><tr><th>Order</th><th>Customer</th><th>First activity</th><th>Last activity</th><th class="n">Log entries</th></tr>' +
+        d.orders.map(o => '<tr><td><a href="#" data-ol="' + esc(o.orderNo) + '">ORD-' + esc(o.orderNo) + '</a></td><td>' + esc(o.customer) + '</td><td>' + fmtWhenLong(o.first) + '</td><td>' + fmtWhenLong(o.last) + '</td><td class="n">' + o.events + '</td></tr>').join('') + '</table></div>' : '';
+      out.querySelectorAll('[data-ol]').forEach(a => a.onclick = ev => { ev.preventDefault(); olSearch(a.dataset.ol); });
+      return;
+    }
+    const f = ($('olFilter') ? $('olFilter').value : '').trim().toLowerCase();
+    const want = e => !f || (String(e.product || '') + ' ' + String(e.lot || '') + ' ' + String(e.detail || '')).toLowerCase().includes(f);
+    const flagged = d.lines.filter(l => l.flag);
+    $('olMsg').textContent = '';
+    // runs of scans of the same lot become one row
+    const rows = [];
+    for (const e of d.events) {
+      const last = rows[rows.length - 1];
+      if (e.event === 'scan_ok' && last && last.event === 'scan_ok' && last.product === e.product && last.lot === e.lot && last.picker === e.picker) { last.n++; last.until = e.timestamp; last.after = e.after; }
+      else rows.push(Object.assign({ n: 1, until: e.timestamp }, e));
+    }
+    const lines = d.lines.filter(want), evs = rows.filter(want);
+    const qty = e => e.event === 'order_loaded' || e.event === 'order_refreshed' ? e.before + ' lines / ' + e.target + ' units' : (e.event === 'order_verified' || e.event === 'order_issues' || e.event === 'order_complete' || e.event === 'order_short') ? e.before + ' / ' + e.target + ' units' : (e.target ? e.before + ' → ' + e.after + ' / ' + e.target : '');
+    out.innerHTML =
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:baseline"><div style="font-family:var(--head);font-weight:800;font-size:18px;color:var(--navy)">ORD-' + esc(d.order.orderNo) + ' · ' + esc(d.order.customer) + '</div>' +
+      '<div class="muted">' + fmtWhenLong(d.order.first) + ' to ' + fmtWhenLong(d.order.last) + ' · ' + d.lines.length + ' lines · ' + d.events.length + ' log entries</div></div>' +
+      (flagged.length ? '<div style="margin-top:8px"><span class="pill warn">' + flagged.length + (flagged.length === 1 ? ' line was' : ' lines were') + ' confirmed by typing a count with no label scanned</span> <span class="muted">The gun could not check the product on ' + (flagged.length === 1 ? 'that line' : 'those lines') + '.</span></div>' : '') +
+      '<div style="margin-top:10px"><input id="olFilter" placeholder="Filter by product or lot (e.g. peach)" value="' + esc(f) + '" autocomplete="off" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:280px"></div>' +
+      '<h2 style="margin-top:14px">Lines: how each was picked</h2><div class="tablewrap"><table><tr><th>When</th><th>Product</th><th>Lot</th><th class="n">Qty</th><th>How it was confirmed</th><th>Picker</th></tr>' +
+      (lines.length ? lines.map(l => '<tr' + (l.flag ? ' style="background:var(--warn-bg)"' : '') + '><td>' + fmtWhenLong(l.at) + '</td><td>' + esc(l.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(l.lot) + '</td><td class="n">' + (l.short ? l.short.found + ' of ' + l.short.of : (l.counted ? l.counted.to : l.scans) + ' / ' + l.target) + '</td><td>' +
+        (l.flag ? '<span class="pill warn">' + esc(l.how) + '</span>' : l.short ? '<span class="pill err">' + esc(l.how) + '</span>' : esc(l.how)) + (l.counted && l.counted.scansBefore ? ' <span class="muted">(' + l.counted.scansBefore + ' scanned)</span>' : '') + (l.notes.length ? ' <span class="muted">· ' + esc(l.notes.join(', ')) + '</span>' : '') + '</td><td>' + esc(l.picker) + '</td></tr>').join('') : '<tr><td class="empty" colspan="6">No lines match.</td></tr>') + '</table></div>' +
+      '<h2>Everything that happened</h2><div class="tablewrap"><table><tr><th>When</th><th>Who</th><th>What</th><th>Product</th><th>Lot</th><th class="n">Before → after / target</th><th>Detail</th></tr>' +
+      (evs.length ? evs.map(e => '<tr><td>' + fmtWhenLong(e.timestamp) + (e.n > 1 ? ' to ' + fmtClock(e.until) : '') + '</td><td>' + esc(e.picker) + '</td><td class="ev-' + esc(e.event) + '">' + esc(EVENT_NAMES[e.event] || e.event) + (e.n > 1 ? ' ×' + e.n : '') + '</td><td>' + esc(e.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(e.lot) + '</td><td class="n">' + qty(e) + '</td><td class="muted" style="white-space:normal;min-width:220px">' + esc(e.detail) + '</td></tr>').join('') : '<tr><td class="empty" colspan="7">Nothing matches.</td></tr>') + '</table></div>';
+    $('olFilter').oninput = () => { const pos = $('olFilter').selectionStart; olRender(); const el = $('olFilter'); el.focus(); el.setSelectionRange(pos, pos); };
+  }
+  async function olSearch(q) {
+    q = String(q == null ? $('olQ').value : q).trim(); if (!q) return;
+    $('olQ').value = q; $('olMsg').textContent = 'Searching…';
+    try {
+      const r = await fetch('/api/order-log?q=' + encodeURIComponent(q), { credentials: 'same-origin', cache: 'no-store' });
+      if (r.status === 401) { $('olMsg').textContent = 'Sign in on the pick app first, then come back to this page.'; return; }
+      olData = await r.json(); if (olData.error) throw new Error(olData.error);
+      olRender(); $('olBox').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } catch (e) { $('olMsg').textContent = 'Search failed: ' + e.message; }
+  }
+  $('olGo').onclick = () => olSearch();
+  $('olQ').onkeydown = e => { if (e.key === 'Enter') olSearch(); };
+  $('olClose').onclick = () => { olData = null; olRender(); $('olMsg').textContent = 'Every pick and action on an order, from any date.'; };
+  // order numbers in the tables below open the same view
+  document.addEventListener('click', e => { const a = e.target.closest && e.target.closest('[data-order]'); if (a) { e.preventDefault(); olSearch(a.dataset.order); } });
+  { const q0 = new URLSearchParams(location.search).get('order'); if (q0) olSearch(q0); }
 
   /* ---- shortages + email ---- */
   async function shortages() {

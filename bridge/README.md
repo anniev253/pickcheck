@@ -362,6 +362,12 @@ events queue on the gun and send when it reconnects.
 - **Reports page:** open `http://<bridge-pc>:8080/reports` on any PC or phone. Shows orders verified,
   units picked, scans, rejected scans and average minutes per order, by day and by order, plus the
   full event log. Today / 7 days / 30 days / custom range, and a Download CSV button.
+- **Find an order** (top of the reports page, or `/reports?order=16446`): type an order number or part
+  of a store name to see everything on file for that order from any date. "Lines" shows how each line
+  was confirmed and when (every unit scanned / label scanned then count typed / count typed with NO
+  label scanned / declared short); a count typed with no scan is highlighted, because the gun could
+  not check the product on that line. "Everything that happened" is the order's full log, including
+  Hub, email and manifest actions. API: `GET /api/order-log?q=<order number or store name>`.
 - The picker's name comes from `pickerName` in `config.json` and can be changed on the gun's home
   screen (tap Change next to the name).
 
