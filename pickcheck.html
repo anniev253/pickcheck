@@ -1008,7 +1008,28 @@ const App = (() => {
     finally { pollingOffice = false; }
   }
   setInterval(() => pollOffice(false), 8000);
-  setInterval(() => { if (document.visibilityState === 'visible') fetch('/api/health', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : {}).then(h => { if (typeof h.countNeedsScan === 'boolean' && state.countNeedsScan !== h.countNeedsScan) { state.countNeedsScan = h.countNeedsScan; save(); } }).catch(() => {}); }, 60000);
+  // Once a minute: the bridge's settings, and whether the bridge now has a newer copy of this app. A newer copy is loaded by
+  // itself at a quiet moment (no sheet or camera open, nothing being typed, no scan in the last 15 seconds, nothing waiting
+  // to be sent). The pick in progress is kept on the gun, so the screen comes back where it was.
+  let appSha = '', reloadWanted = false;
+  async function checkBridge() {
+    if (document.visibilityState !== 'visible') return;
+    try {
+      const r = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' }); if (!r.ok) return;
+      const h = await r.json();
+      if (typeof h.countNeedsScan === 'boolean' && state.countNeedsScan !== h.countNeedsScan) { state.countNeedsScan = h.countNeedsScan; save(); }
+      const sha = h.version && h.version.sha; if (!sha) return;
+      if (!appSha) appSha = sha; else if (sha !== appSha) reloadWanted = true;
+    } catch (e) {}
+  }
+  setTimeout(checkBridge, 4000); setInterval(checkBridge, 60000);
+  setInterval(() => {
+    if (!reloadWanted || $('sheetWrap').classList.contains('open') || state.queue.length || Date.now() - lastKeyAt < 15000) return;
+    const el = document.activeElement, v = document.querySelector('video');
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.id !== 'wedgeIn') return;
+    if (v && !v.paused && v.srcObject) return;
+    location.reload();
+  }, 5000);
 
   function closeSheet() { $('sheetWrap').classList.remove('open'); sheetLineIdx = -1; sheetLotIdx = -1; needScan = null; setTimeout(focusWedge, 50); }
   function openKeyEntry() {
@@ -1129,18 +1150,53 @@ const App = (() => {
   wedge.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;pointer-events:none';
   document.body.appendChild(wedge);
 
-  let buf = '', lastKeyAt = 0, idleTimer = 0;
-  function commitScan() { clearTimeout(idleTimer); idleTimer = 0; const s = buf.trim(); buf = ''; if (s.length >= 3) handleScan(s); }
+  let buf = '', lastKeyAt = 0, idleTimer = 0, bufStartAt = 0, lastCode = '', lastCommitAt = 0, enterGuardUntil = 0;
+  // The lot barcodes of the order on screen. A burst that spells one of them is complete: no need to wait for it to go quiet.
+  let codeMemo = { order: null, set: null };
+  function knownCodes() {
+    if (!order || !$('scr-pick').classList.contains('active')) return null;
+    if (codeMemo.order !== order) { const set = new Set(); order.lines.forEach(l => l.allocs.forEach(a => a.barcodes.forEach(b => set.add(String(b))))); codeMemo = { order, set }; }
+    return codeMemo.set;
+  }
+  // Two reads that arrived as one burst: the same label read twice in a row is ONE scan (the imager saw one label, not two
+  // units); different lots of this order run together are one scan each.
+  function splitBurst(s) {
+    for (let k = 2; k <= 6; k++) if (s.length % k === 0) { const u = s.slice(0, s.length / k); if (u.length >= 8 && u.repeat(k) === s) return [u]; }
+    const codes = knownCodes();
+    if (codes && codes.size) {
+      const parts = []; let rest = s;
+      while (rest) { let hit = ''; for (const c of codes) if (c.length > hit.length && rest.startsWith(c)) hit = c; if (!hit) break; parts.push(hit); rest = rest.slice(hit.length); }
+      if (!rest && parts.length > 1) return parts.filter((p, i) => i === 0 || p !== parts[i - 1]);
+    }
+    return [s];
+  }
+  function commitScan() {
+    clearTimeout(idleTimer); idleTimer = 0; const s = buf.trim(), startedAt = bufStartAt; buf = '';
+    if (s.length < 3) return;
+    for (const part of splitBurst(s)) {
+      // the same label again, starting within a fifth of a second of the last read: the imager read it twice, not a second unit
+      if (part === lastCode && startedAt - lastCommitAt < 200) { lastCommitAt = Date.now(); continue; }
+      lastCode = part; lastCommitAt = Date.now();
+      handleScan(part);
+    }
+  }
   function feedChar(ch) {
     const now = Date.now();
     if (now - lastKeyAt > 1500) buf = '';
+    if (!buf) bufStartAt = now;
     buf += ch; lastKeyAt = now;
-    clearTimeout(idleTimer); idleTimer = setTimeout(commitScan, 180);
+    clearTimeout(idleTimer);
+    const codes = knownCodes();
+    if (codes && codes.has(buf)) {                                       // a whole lot barcode of this order: count it now
+      let longer = false; for (const c of codes) if (c.length > buf.length && c.startsWith(buf)) { longer = true; break; }
+      if (!longer) { enterGuardUntil = now + 300; commitScan(); return; }
+    }
+    idleTimer = setTimeout(commitScan, 180);
   }
   document.addEventListener('keydown', e => {
     const el = document.activeElement, tag = el && el.tagName, isWedge = el === wedge;
     if ((tag === 'INPUT' || tag === 'TEXTAREA') && !isWedge) return;   // real form fields handle their own typing
-    if (e.key === 'Enter' || e.key === 'Tab') { if (buf.length) { e.preventDefault(); commitScan(); } return; }
+    if (e.key === 'Enter' || e.key === 'Tab') { if (buf.length) { e.preventDefault(); commitScan(); } else if (Date.now() < enterGuardUntil) e.preventDefault(); return; }   // the Enter that ends a scan already counted must not press a button
     if (isWedge) return;                                               // the hidden field reports its text through the input event below
     if (e.key && e.key.length === 1) { feedChar(e.key); e.preventDefault(); }
     else if (e.key === 'Backspace') buf = buf.slice(0, -1);
