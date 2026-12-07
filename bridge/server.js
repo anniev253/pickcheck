@@ -298,7 +298,7 @@ const DATA_DIR = path.join(ROOT, 'data');
 const REPORTS_HTML = path.join(ROOT, 'reports.html');
 const CSV_HEADER = ['timestamp', 'picker', 'orderNo', 'customer', 'event', 'product', 'lot', 'before', 'after', 'target', 'detail'];
 let lastEventAt = 0;   // when the gun last reported activity (used to avoid updating mid-pick)
-const EVENT_TYPES = new Set(['order_loaded', 'order_refreshed', 'scan_ok', 'scan_rejected', 'count_set', 'line_short', 'line_unshort', 'line_reset', 'order_complete', 'order_short', 'order_verified', 'order_issues', 'order_cleared']);
+const EVENT_TYPES = new Set(['order_loaded', 'order_refreshed', 'scan_ok', 'scan_rejected', 'count_set', 'line_short', 'line_unshort', 'line_reset', 'order_complete', 'order_short', 'order_verified', 'order_issues', 'order_cleared', 'label_checked']);
 // (the bridge itself also writes 'erp_marked' / 'erp_failed' / 'email_sent' / 'email_failed' rows; those never come from the gun)
 
 const pad = n => String(n).padStart(2, '0');
@@ -395,19 +395,27 @@ function orderLog(q) {
   // Per line: how its quantity was confirmed. A count typed in with no label scanned is the one to look at.
   const lines = new Map();
   for (const e of events) {
-    if (!e.product || !/^(scan_ok|count_set|line_short|line_unshort|line_reset)$/.test(e.event)) continue;
+    if (!e.product || !/^(scan_ok|label_checked|count_set|line_short|line_unshort|line_reset|override_requested|override_allowed|override_refused)$/.test(e.event)) continue;
     const k = e.product + '|' + e.lot;
-    const l = lines.get(k) || { product: e.product, lot: e.lot, target: 0, scans: 0, firstAt: e.timestamp, lastAt: e.timestamp, picker: e.picker, counted: null, short: null, notes: [] };
+    const l = lines.get(k) || { product: e.product, lot: e.lot, target: 0, scans: 0, typed: 0, checks: 0, allowed: false, firstAt: e.timestamp, lastAt: e.timestamp, picker: e.picker, counted: null, short: null, notes: [] };
     lines.set(k, l); l.lastAt = e.timestamp; if (e.target) l.target = e.target; if (e.picker && e.picker !== 'office' && e.picker !== 'bridge') l.picker = e.picker;
-    if (e.event === 'scan_ok') l.scans++;
-    else if (e.event === 'count_set') l.counted = { at: e.timestamp, from: e.before, to: e.after, scansBefore: l.scans };
+    if (e.event === 'scan_ok') { if (/typed by hand/.test(e.detail || '')) l.typed++; else l.scans++; }
+    else if (e.event === 'label_checked') l.checks++;
+    else if (e.event === 'override_requested') l.notes.push('office asked for a count without a scan');
+    else if (e.event === 'override_allowed') { l.allowed = true; l.notes.push('office allowed it'); }
+    else if (e.event === 'override_refused') l.notes.push('office refused');
+    else if (e.event === 'count_set') l.counted = { at: e.timestamp, from: e.before, to: e.after, scansBefore: l.scans + l.checks, override: /office override/.test(e.detail || '') };
     else if (e.event === 'line_short') l.short = { at: e.timestamp, found: e.before, of: e.target };
     else if (e.event === 'line_unshort') { l.short = null; l.notes.push(e.picker === 'office' ? 'shortage cleared by the office' : 'units found later'); }
     else if (e.event === 'line_reset') { l.scans = 0; l.counted = null; l.short = null; l.notes.push('line reset'); }
   }
   for (const l of lines.values()) {
-    l.how = l.short ? 'declared short' : l.counted ? (l.counted.scansBefore ? 'label scanned, then count typed' : 'count typed, NO label scanned') : l.scans ? 'every unit scanned' : 'no pick recorded';
-    l.flag = !l.short && !!l.counted && !l.counted.scansBefore;
+    // Before the gun required a scan (Dec 2026) it did not record a scan that only opened the count pad, so an old count with
+    // no scan on record may still have had one; hence "no label scan on record".
+    l.how = l.short ? 'declared short' : l.counted ? (l.counted.override ? 'count typed, allowed by the office (no label scanned)' : l.counted.scansBefore ? 'label scanned, then count typed' : 'count typed, no label scan on record')
+      : l.scans ? 'every unit scanned' : l.typed ? 'lot number typed by hand for every unit' : 'no pick recorded';
+    if (l.typed && (l.scans || l.counted)) l.notes.push(l.typed + ' entered by typing the lot number');
+    l.flag = !l.short && ((!!l.counted && (!l.counted.scansBefore || l.counted.override)) || (!l.counted && !l.scans && l.typed > 0));
     l.at = l.counted ? l.counted.at : l.short ? l.short.at : l.lastAt;
   }
   return { query: q, orders, order: { orderNo: digits, customer: orders[0].customer, first: orders[0].first, last: orders[0].last }, lines: [...lines.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))), events };
@@ -823,9 +831,9 @@ const notify = (() => {
   let last = null;
   const c = () => cfg.notify;
   const configured = () => !!(c().host && c().user && c().password && c().to);
-  // An email whose text carries a "shortage fixed" link (/admin?fixed=...) also goes out as HTML, with that link drawn as a
+  // An email whose text carries one of our action links (/admin?fixed=..., /reports?override=...) also goes out as HTML, with that link drawn as a
   // button. The link line is replaced by the button; everything else reads the same as the text. Other emails stay plain text.
-  const FIX_URL = /https?:\/\/[^\s<>"]+\/admin\?fixed=([\d,]+)[^\s<>"]*/;
+  const FIX_URL = /https?:\/\/[^\s<>"]+\/(?:admin\?fixed=|reports\?override=)[^\s<>"]*/;
   function htmlWithButtons(text) {
     if (!FIX_URL.test(text)) return '';
     const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -833,9 +841,8 @@ const notify = (() => {
     for (const line of String(text).split('\n')) {
       const m = line.match(FIX_URL);
       if (!m) { out.push(esc(line).replace(/^ +/, s => '&nbsp;'.repeat(s.length)).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1">$1</a>') + '<br>'); continue; }
-      const nos = m[1].split(',').filter(Boolean);
       // the button says what the line says before its link: "ORD-16550 - STORE NAME - Fixed"
-      const label = line.slice(0, m.index).trim().replace(/:$/, '').trim() || (nos.length === 1 ? 'ORD-' + nos[0] + ' - Fixed' : 'All ' + nos.length + ' orders - Fixed');
+      const label = line.slice(0, m.index).trim().replace(/:$/, '').trim() || 'Open';
       out.push('<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:8px 0 10px 0"><tr><td bgcolor="#1d6b3a" style="background:#1d6b3a;border-radius:8px;padding:12px 22px">'
         + '<a href="' + esc(m[0]) + '" style="color:#ffffff;text-decoration:none;font-weight:bold;font-family:Segoe UI,Arial,sans-serif;font-size:15px;display:inline-block">' + esc(label) + '</a></td></tr></table>');
     }
@@ -936,6 +943,54 @@ async function remindShortages(orderNos, reason, day) {
       ...nos.map(n => '   ORD-' + n + ' - ' + ((open.find(x => x.orderNo === n) || {}).customer || 'order') + ' - Fixed:  ' + fixLink([n], day)), ...(nos.length > 1 ? ['   All ' + nos.length + ' orders - Fixed:  ' + fixLink(nos, day)] : []), '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
   return { sent: !!r.ok, message: r.message, orders: nos, shortages: open };
 }
+
+// ---------------------------------------------------------------- office override: a count without a scanned label
+// The gun accepts a typed count for a lot only after a label from that lot was scanned (so it has checked the product). When
+// a label will not scan, the picker asks the office from the gun: the bridge emails the office one message with a button,
+// and the gun unlocks that lot once the office allows it. The decision needs the key in the emailed link, so it cannot be
+// given from the gun itself. One request (one email) per lot.
+const overrides = (() => {
+  const FILE = path.join(DATA_DIR, 'overrides.json');
+  const load = () => { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')).requests || []; } catch (e) { return []; } };
+  const save = list => { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE, JSON.stringify({ requests: list.slice(-400) }, null, 1)); };
+  const pub = r => ({ id: r.id, at: r.at, orderNo: r.orderNo, customer: r.customer, product: r.product, lot: r.lot, qty: r.qty, picker: r.picker, status: r.status, decidedAt: r.decidedAt || '' });   // never the key
+  const event = (r, name, who, detail) => { try { appendEvents([{ ts: Date.now(), picker: who, orderNo: r.orderNo, customer: r.customer, event: name, product: r.product, lot: r.lot, before: 0, after: 0, target: r.qty, detail }]); } catch (e) {} };
+  async function request(b) {
+    const orderNo = String(b.orderNo || '').replace(/\D/g, '').slice(0, 12), product = clip(b.product, 120), lot = clip(b.lot, 40);
+    if (!orderNo || !product || !lot) throw httpError(400, 'The order, product and lot are needed.');
+    const list = load();
+    const open = list.find(x => x.orderNo === orderNo && x.lot === lot && (x.status === 'pending' || x.status === 'allowed'));
+    if (open) return pub(open);
+    if (!cfg.notify.enabled || !notify.status().configured) throw httpError(400, 'The office cannot be asked: email is not set up on the bridge.');
+    const r = { id: crypto.randomBytes(6).toString('hex'), key: crypto.randomBytes(18).toString('hex'), at: new Date().toISOString(), orderNo, customer: clip(b.customer, 80), product, lot, qty: num(b.qty), picker: clip(b.picker, 60) || cfg.pickerName, status: 'pending' };
+    list.push(r); save(list);
+    const link = (cfg.publicUrl || '').split('?')[0].replace(/\/+$/, '') + '/reports?override=' + r.id + '&k=' + r.key;
+    const sent = await notify.send('Count without a scan? ORD-' + orderNo + ' ' + product,
+      [r.picker + ' asks to enter a count on a line WITHOUT scanning a label.', '',
+        'Order:     ORD-' + orderNo + (r.customer ? ' (' + r.customer + ')' : ''), 'Product:   ' + product, 'Lot:       ' + lot, 'Quantity:  ' + r.qty, 'Asked:     ' + new Date(r.at).toLocaleString(), '',
+        'The gun needs one label from the lot scanned before it accepts a count, so that it has checked the product. Allow this only if the label really cannot be scanned and the right product is in hand.', '',
+        '   ORD-' + orderNo + ' - ' + (r.customer || 'order') + ' - Allow or refuse:  ' + link, '',
+        'Nothing changes until you press Allow or Refuse on the page that opens. Meanwhile the picker can carry on with other lines.', '', '— Oleum Orders (Pick Check bridge)'].join('\n'));
+    if (!sent.ok) { save(load().filter(x => x.id !== r.id)); throw httpError(502, 'The email to the office could not be sent (' + sent.message + '). Try again.'); }
+    event(r, 'override_requested', r.picker, 'asked the office to allow a count without a label scan');
+    log('Override asked: ORD-' + orderNo + ' ' + product + ' (lot ' + lot + ') by ' + r.picker);
+    return pub(r);
+  }
+  function decide(id, key, allow) {
+    const list = load(), r = list.find(x => x.id === String(id || ''));
+    if (!r) throw httpError(404, 'That request is not on file.');
+    if (!key || !safeEqual(key, r.key)) throw httpError(403, 'Open this from the button in the email: the decision needs the key in that link.');
+    if (r.status !== 'pending') return pub(r);
+    r.status = allow ? 'allowed' : 'refused'; r.decidedAt = new Date().toISOString(); save(list);
+    event(r, allow ? 'override_allowed' : 'override_refused', 'office', allow ? 'the office allowed a count without a label scan' : 'the office refused a count without a label scan');
+    log('Override ' + r.status + ': ORD-' + r.orderNo + ' ' + r.product);
+    return pub(r);
+  }
+  const view = (id, key) => { const r = load().find(x => x.id === String(id || '')); if (!r) throw httpError(404, 'That request is not on file.'); return Object.assign(pub(r), { canDecide: !!key && safeEqual(key, r.key) }); };
+  const forOrder = no => load().filter(x => x.orderNo === String(no || '').replace(/\D/g, '')).map(pub);
+  const recent = () => { const cut = Date.now() - 3 * 86400000; return load().filter(x => x.status === 'pending' || Date.parse(x.at) > cut).map(pub).reverse().slice(0, 40); };
+  return { request, decide, view, forOrder, recent };
+})();
 
 // ---------------------------------------------------------------- daily manifest run (Mon-Thu, through the Hub)
 // Manifests, invoices and emails the orders leaving on the next pickup day: tomorrow, or the coming Monday when it runs on
@@ -1880,6 +1935,14 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { matches });
       }
       if (p === '/api/order-log') return send(res, 200, orderLog(url.searchParams.get('q')));
+      // Count without a scanned label: the gun asks, the office decides from the emailed link, the gun reads the answer.
+      if (req.method === 'POST' && p === '/api/override/request') return send(res, 200, await overrides.request(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/override/decide') { const b = await readBody(req); return send(res, 200, overrides.decide(b.id, b.k, b.allow === true)); }
+      if (isGet && p === '/api/override') {
+        if (url.searchParams.get('id')) return send(res, 200, overrides.view(url.searchParams.get('id'), url.searchParams.get('k')));
+        if (url.searchParams.get('order')) return send(res, 200, { requests: overrides.forOrder(url.searchParams.get('order')) });
+        return send(res, 200, { requests: overrides.recent() });
+      }
       if (p === '/api/search') {
         const q = (url.searchParams.get('q') || '').trim();
         if (q.length < 2) return send(res, 200, []);

@@ -39,7 +39,7 @@
   .pill.ok{background:var(--go-bg);color:var(--go)} .pill.warn{background:var(--warn-bg);color:var(--warn)} .pill.err{background:var(--err-bg);color:var(--err)}
   .empty{color:var(--muted);padding:18px;text-align:center}
   .muted{color:var(--text-2)}
-  .ev-scan_ok{color:var(--go);font-weight:700} .ev-scan_rejected{color:var(--err);font-weight:700} .ev-order_verified,.ev-order_complete,.ev-erp_marked{color:var(--gold-600);font-weight:700} .ev-erp_failed{color:var(--err);font-weight:700} .ev-order_issues,.ev-line_short,.ev-order_short{color:var(--warn);font-weight:700} .ev-email_sent{color:var(--gold-600)} .ev-email_failed{color:var(--err);font-weight:700}
+  .ev-scan_ok{color:var(--go);font-weight:700} .ev-scan_rejected{color:var(--err);font-weight:700} .ev-order_verified,.ev-order_complete,.ev-erp_marked{color:var(--gold-600);font-weight:700} .ev-erp_failed{color:var(--err);font-weight:700} .ev-order_issues,.ev-line_short,.ev-order_short,.ev-override_requested,.ev-override_allowed,.ev-override_refused{color:var(--warn);font-weight:700} .ev-email_sent{color:var(--gold-600)} .ev-email_failed{color:var(--err);font-weight:700}
   .notice{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:16px}
   .range-btn{font-family:var(--sans);font-size:13px;font-weight:700;padding:8px 14px;border-radius:8px;background:var(--gold);color:#fff;border:1px solid var(--gold);cursor:pointer}
   .range-btn.secondary{background:var(--surface);color:var(--navy);border-color:var(--line)}
@@ -49,6 +49,20 @@
 <div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Reports</span><nav style="margin-left:auto;display:flex;gap:16px"><a href="/reports" style="margin-left:0;color:#fff;border-bottom:2px solid var(--gold-400);padding-bottom:2px">Reports</a><a href="/admin" style="margin-left:0">Admin</a><a href="/" style="margin-left:0">Pick app</a></nav></div>
 <div class="wrap">
   <h1>Pick reports</h1>
+  <div class="notice" id="ovBox" style="display:none;margin:10px 0 0;border-color:var(--warn);background:#fffbeb">
+    <div style="font-family:var(--head);font-weight:800;font-size:17px;color:var(--navy)" id="ovTitle">Count without a scan?</div>
+    <div id="ovText" style="margin:6px 0 10px;white-space:pre-wrap;line-height:1.5"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <button class="range-btn" id="ovAllow" style="background:var(--go);border-color:var(--go)">Allow the count</button>
+      <button class="range-btn secondary" id="ovRefuse">Refuse</button>
+      <span id="ovResult" style="font-weight:700"></span>
+    </div>
+  </div>
+  <div class="notice" id="ovList" style="display:none;margin:10px 0 0">
+    <div style="font-weight:700">Count requests from the gun</div>
+    <div class="muted" style="margin-bottom:8px">The picker asked to enter a count without scanning a label. Answer from the button in the email you were sent.</div>
+    <div class="tablewrap"><table id="ovTable"></table></div>
+  </div>
   <div class="notice" id="olBox" style="margin:10px 0 0">
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       <div style="font-weight:700">Find an order</div>
@@ -148,7 +162,7 @@
   const EVENT_NAMES = { order_loaded: 'Order opened on the gun', order_refreshed: 'Refreshed from Cultivera', scan_ok: 'Scanned', scan_rejected: 'Scan rejected', count_set: 'Count typed in',
     line_short: 'Declared short', line_unshort: 'Shortage cleared', line_reset: 'Line reset', order_complete: 'Every line done', order_verified: 'Order verified', order_short: 'Finished short',
     order_issues: 'Finished with issues', order_cleared: 'Order cleared from the gun', erp_marked: 'Marked picked in the Hub', erp_failed: 'Hub update failed', email_sent: 'Email sent', email_failed: 'Email failed',
-    manifest_done: 'Manifest run', manifest_failed: 'Manifest run stopped', ccrs_resubmitted: 'CCRS data re-submitted', ccrs_resubmit_failed: 'CCRS re-submit failed' };
+    label_checked: 'Label scanned (count mode)', override_requested: 'Asked the office: count without a scan', override_allowed: 'Office allowed the count', override_refused: 'Office refused the count', manifest_done: 'Manifest run', manifest_failed: 'Manifest run stopped', ccrs_resubmitted: 'CCRS data re-submitted', ccrs_resubmit_failed: 'CCRS re-submit failed' };
   const fmtWhenLong = s => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }); };
   const fmtClock = s => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); };
   let olData = null;
@@ -179,7 +193,7 @@
     out.innerHTML =
       '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:baseline"><div style="font-family:var(--head);font-weight:800;font-size:18px;color:var(--navy)">ORD-' + esc(d.order.orderNo) + ' · ' + esc(d.order.customer) + '</div>' +
       '<div class="muted">' + fmtWhenLong(d.order.first) + ' to ' + fmtWhenLong(d.order.last) + ' · ' + d.lines.length + ' lines · ' + d.events.length + ' log entries</div></div>' +
-      (flagged.length ? '<div style="margin-top:8px"><span class="pill warn">' + flagged.length + (flagged.length === 1 ? ' line was' : ' lines were') + ' confirmed by typing a count with no label scanned</span> <span class="muted">The gun could not check the product on ' + (flagged.length === 1 ? 'that line' : 'those lines') + '.</span></div>' : '') +
+      (flagged.length ? '<div style="margin-top:8px"><span class="pill warn">' + flagged.length + (flagged.length === 1 ? ' line was' : ' lines were') + ' confirmed by a typed count with no label scan on record</span> <span class="muted">The gun did not check the product on ' + (flagged.length === 1 ? 'that line' : 'those lines') + '.</span></div>' : '') +
       '<div style="margin-top:10px"><input id="olFilter" placeholder="Filter by product or lot (e.g. peach)" value="' + esc(f) + '" autocomplete="off" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:280px"></div>' +
       '<h2 style="margin-top:14px">Lines: how each was picked</h2><div class="tablewrap"><table><tr><th>When</th><th>Product</th><th>Lot</th><th class="n">Qty</th><th>How it was confirmed</th><th>Picker</th></tr>' +
       (lines.length ? lines.map(l => '<tr' + (l.flag ? ' style="background:var(--warn-bg)"' : '') + '><td>' + fmtWhenLong(l.at) + '</td><td>' + esc(l.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(l.lot) + '</td><td class="n">' + (l.short ? l.short.found + ' of ' + l.short.of : (l.counted ? l.counted.to : l.scans) + ' / ' + l.target) + '</td><td>' +
@@ -204,6 +218,49 @@
   // order numbers in the tables below open the same view
   document.addEventListener('click', e => { const a = e.target.closest && e.target.closest('[data-order]'); if (a) { e.preventDefault(); olSearch(a.dataset.order); } });
   { const q0 = new URLSearchParams(location.search).get('order'); if (q0) olSearch(q0); }
+
+  /* ---- count without a scanned label: the office's answer (opened from the button in the email) ---- */
+  (async () => {
+    const q = new URLSearchParams(location.search), id = q.get('override'), k = q.get('k') || '';
+    if (!id) return;
+    const box = $('ovBox'); box.style.display = '';
+    const show = r => {
+      $('ovTitle').textContent = 'Count without a scan? ORD-' + r.orderNo + (r.customer ? ' · ' + r.customer : '');
+      $('ovText').textContent = r.picker + ' asks to enter a count without scanning a label.\n\nProduct:   ' + r.product + '\nLot:       ' + r.lot + '\nQuantity:  ' + r.qty + '\nAsked:     ' + fmtWhenLong(r.at) +
+        '\n\nThe gun needs one label from the lot scanned so it can check the product. Allow this only if the label really cannot be scanned and the right product is in hand.';
+      const done = r.status !== 'pending';
+      $('ovAllow').style.display = $('ovRefuse').style.display = done || !r.canDecide ? 'none' : '';
+      $('ovResult').textContent = r.status === 'allowed' ? '✓ Allowed' + (r.decidedAt ? ' ' + fmtWhenLong(r.decidedAt) : '') + '. The gun lets the picker type the count for this lot.'
+        : r.status === 'refused' ? '✕ Refused' + (r.decidedAt ? ' ' + fmtWhenLong(r.decidedAt) : '') + '. The picker has to scan a label or mark the line short.'
+        : !r.canDecide ? 'Open this from the button in the email to answer it.' : '';
+      $('ovResult').style.color = r.status === 'allowed' ? 'var(--go)' : r.status === 'refused' ? 'var(--err)' : 'var(--text-2)';
+    };
+    const decide = async allow => {
+      $('ovAllow').disabled = $('ovRefuse').disabled = true;
+      try {
+        const r = await fetch('/api/override/decide', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, k, allow }) }).then(async x => { const j = await x.json(); if (!x.ok) throw new Error(j.error || x.status); return j; });
+        show(Object.assign(r, { canDecide: true })); ovList();
+      } catch (e) { $('ovResult').textContent = 'Could not save the answer: ' + e.message; $('ovResult').style.color = 'var(--err)'; $('ovAllow').disabled = $('ovRefuse').disabled = false; }
+    };
+    $('ovAllow').onclick = () => decide(true); $('ovRefuse').onclick = () => decide(false);
+    try {
+      const x = await fetch('/api/override?id=' + encodeURIComponent(id) + '&k=' + encodeURIComponent(k), { credentials: 'same-origin', cache: 'no-store' });
+      if (x.status === 401) { $('ovText').textContent = 'Sign in on the pick app first, then open the button in the email again.'; $('ovAllow').style.display = $('ovRefuse').style.display = 'none'; return; }
+      const r = await x.json(); if (r.error) throw new Error(r.error);
+      show(r);
+    } catch (e) { $('ovText').textContent = 'Could not read the request: ' + e.message; $('ovAllow').style.display = $('ovRefuse').style.display = 'none'; }
+  })();
+  async function ovList() {
+    try {
+      const r = await fetch('/api/override', { credentials: 'same-origin', cache: 'no-store' }).then(x => x.json());
+      const list = (r.requests || []);
+      $('ovList').style.display = list.some(x => x.status === 'pending') ? '' : 'none';
+      $('ovTable').innerHTML = '<tr><th>Asked</th><th>Order</th><th>Customer</th><th>Product</th><th>Lot</th><th class="n">Qty</th><th>Picker</th><th>Answer</th></tr>' +
+        list.map(x => '<tr><td>' + fmtWhenLong(x.at) + '</td><td><a href="#" data-order="' + esc(x.orderNo) + '">ORD-' + esc(x.orderNo) + '</a></td><td>' + esc(x.customer) + '</td><td>' + esc(x.product) + '</td><td style="font-family:var(--mono);font-size:12px">' + esc(x.lot) + '</td><td class="n">' + x.qty + '</td><td>' + esc(x.picker) + '</td><td>' +
+          (x.status === 'pending' ? '<span class="pill warn">waiting for you</span>' : x.status === 'allowed' ? '<span class="pill ok">allowed</span>' : '<span class="pill err">refused</span>') + '</td></tr>').join('');
+    } catch (e) { /* leave hidden */ }
+  }
+  ovList(); setInterval(ovList, 30000);
 
   /* ---- shortages + email ---- */
   async function shortages() {

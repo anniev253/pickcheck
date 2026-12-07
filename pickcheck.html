@@ -565,7 +565,7 @@ const App = (() => {
           const pa = prev && prev.allocs.find(x => x.barcodes.some(b => a.barcodes.includes(b)));
           let picked = pa ? Math.min(pa.picked, a.qty) : 0;
           if (h) { const fromLog = a.barcodes.map(b => h.lots[b]).find(v => v != null); if (fromLog != null) picked = Math.min(Number(fromLog) || 0, a.qty); }
-          return { barcodes: a.barcodes, qty: a.qty, location: a.location, picked };
+          return { barcodes: a.barcodes, qty: a.qty, location: a.location, picked, seen: pa ? (pa.seen || 0) : 0, allow: pa ? (pa.allow || '') : '', allowAt: pa ? (pa.allowAt || 0) : 0 };
         })
       };
       if (h) { if (!line.allocs.length && h.manual[l.name] != null) line.manual = Number(h.manual[l.name]) || 0; if (h.shorts[l.name]) line.short = true; }
@@ -735,7 +735,7 @@ const App = (() => {
         ? ' · <span class="sec">section: ' + esc(locs.join(' / ')) + '</span>'
         : ' · <span class="loc">📍 ' + esc(locs.join(' / ')) + '</span>');
       const meta = esc([l.strain, l.size].filter(Boolean).join(' · ')) + locHtml;
-      const flags = (l.lotCount ? ' · lot ' + l.lotIndex + ' of ' + l.lotCount : '') + (l.short && !lineDone(l) ? ' · SHORT: found ' + p + ' of ' + t + ' (office notified)' : '') + (l.mode === 'count' ? ' · COUNT MODE' : '');
+      const flags = (l.lotCount ? ' · lot ' + l.lotIndex + ' of ' + l.lotCount : '') + (l.short && !lineDone(l) ? ' · SHORT: found ' + p + ' of ' + t + ' (office notified)' : '') + (l.mode === 'count' ? ' · COUNT MODE' : '') + (l.allocs.some(a => a.allow === 'pending') ? ' · OFFICE ASKED' : l.allocs.some(a => a.allow === 'allowed' && !a.seen && a.picked < a.qty) ? ' · COUNT ALLOWED BY OFFICE' : '');
       const lots = l.allocs.length
         ? '<div class="lots">' + l.allocs.map(a => '<span class="lot4' + (a.picked >= a.qty ? ' full' : '') + '"><small>…</small>' + esc(a.barcodes[0].slice(-tailLen)) + (l.allocs.length > 1 ? '<span class="lq">' + a.picked + '/' + a.qty + '</span>' : '') + '</span>').join('') + '</div>'
         : '<div class="sub" style="color:var(--err);font-weight:700">NOT ALLOCATED IN CULTIVERA</div>';
@@ -766,7 +766,7 @@ const App = (() => {
     return hits.find(h => h.a.picked < h.a.qty) || hits[0] || null;
   }
 
-  function handleScan(text) {
+  function handleScan(text, typed) {
     if ($('scr-leave').classList.contains('active')) { leaveScan(text); return; }
     if ($('scr-home').classList.contains('active')) {
       homeScanBlocked();   // orders are opened by typing the number: a scan here opens nothing
@@ -777,9 +777,15 @@ const App = (() => {
     if (hit && hit.ambiguous) { result(false, 'Type more digits', text + ' matches ' + hit.ambiguous + ' lots on this order'); beep(false); logEvent('scan_rejected', { lot: text, detail: 'ambiguous partial entry' }); return; }
     if (!hit) { result(false, 'Wrong item', text + ' is not on this order'); beep(false); logEvent('scan_rejected', { lot: text, detail: 'not on order' }); return; }
     if (hit.a.picked >= hit.a.qty) { result(false, 'Already complete', hit.l.name + ' — all ' + hit.a.qty + ' picked for this lot'); beep(false); revealLine(hit.li); logEvent('scan_rejected', { product: hit.l.name, lot: text, before: hit.a.picked, after: hit.a.picked, target: hit.a.qty, detail: 'lot already complete' }); return; }
-    if (hit.l.mode === 'count') { result(true, 'Item OK', hit.l.name + ' — enter the count'); beep(true); openSheet(hit.li, hit.ai); return; }
+    if (hit.l.mode === 'count') {
+      if (!typed && !hit.a.seen) { hit.a.seen = 1; save(); logEvent('label_checked', { product: hit.l.name, lot: hit.a.barcodes[0], before: hit.a.picked, after: hit.a.picked, target: hit.a.qty, detail: 'label scanned before a count' }); }
+      if (canCount(hit.a)) { result(true, 'Item OK', hit.l.name + ' — enter the count'); beep(true); } else { result(false, 'Scan the label', hit.l.name + ' — a typed lot number is not a scan'); beep(false); }
+      openSheet(hit.li, hit.ai); return;
+    }
     hit.a.picked++;
-    logEvent('scan_ok', { product: hit.l.name, lot: hit.a.barcodes[0], before: hit.a.picked - 1, after: hit.a.picked, target: hit.a.qty });
+    if (!typed) hit.a.seen = 1;
+    logEvent('scan_ok', { product: hit.l.name, lot: hit.a.barcodes[0], before: hit.a.picked - 1, after: hit.a.picked, target: hit.a.qty, detail: typed ? 'lot number typed by hand' : '' });
+    if (!typed && needScan && needScan.li === hit.li && needScan.ai === hit.ai && $('sheetWrap').classList.contains('open')) { save(); renderPick(); beep(true); openSheet(hit.li, hit.ai); return; }   // the sheet was waiting for this scan: go on to the count
     resolveShort(hit.l, 'item found — line fully picked');   // a short line stays short until it is full (a partial find needs no second email)
     save(); renderPick();
     result(true, linePicked(hit.l) + ' / ' + lineTarget(hit.l) + (lineDone(hit.l) ? ' — line complete' : ''), hit.l.name);
@@ -907,7 +913,7 @@ const App = (() => {
         save(); renderPick(); closeSheet();
         checkOrderDone();
       });
-      btn('Reset line to 0', 'danger', () => { if (confirm('Reset this line to 0 picked?')) { logEvent('line_reset', { product: l.name, before: linePicked(l), after: 0, target: lineTarget(l) }); l.allocs.forEach(a => a.picked = 0); l.manual = null; l.short = false; order.doneNotified = false; $('doneBanner').classList.remove('show'); save(); renderPick(); closeSheet(); } });
+      btn('Reset line to 0', 'danger', () => { if (confirm('Reset this line to 0 picked?')) { logEvent('line_reset', { product: l.name, before: linePicked(l), after: 0, target: lineTarget(l) }); l.allocs.forEach(a => { a.picked = 0; a.seen = 0; }); l.manual = null; l.short = false; order.doneNotified = false; $('doneBanner').classList.remove('show'); save(); renderPick(); closeSheet(); } });
       btn('Close', '', closeSheet);
     }
     $('sheetWrap').classList.add('open');
@@ -916,6 +922,8 @@ const App = (() => {
   function showQtyPad(ai) {
     sheetLotIdx = ai; qtyBuffer = '';
     const l = order.lines[sheetLineIdx];
+    if (ai >= 0 && !canCount(l.allocs[ai])) return showNeedScan(ai);
+    needScan = null;
     const target = ai >= 0 ? l.allocs[ai].qty : l.qty;
     $('sheetActions').innerHTML = '';
     $('sheetMeta').textContent = (ai >= 0 ? 'Lot ' + tail(l.allocs[ai].barcodes[0]) : 'Line') + ' — enter how many were picked (expected ' + target + ')';
@@ -933,7 +941,7 @@ const App = (() => {
     ok.onclick = () => {
       const n = parseInt(qtyBuffer, 10); if (isNaN(n)) return;
       const before = ai >= 0 ? l.allocs[ai].picked : (l.manual || 0);
-      logEvent('count_set', { product: l.name, lot: ai >= 0 ? l.allocs[ai].barcodes[0] : '', before, after: n, target });
+      logEvent('count_set', { product: l.name, lot: ai >= 0 ? l.allocs[ai].barcodes[0] : '', before, after: n, target, detail: ai < 0 ? 'line not allocated' : l.allocs[ai].seen ? 'label scanned' : 'office override' });
       if (ai >= 0) { l.allocs[ai].picked = n; l.mode = 'count'; } else { l.manual = n; }
       if (n > target) { beep(false); alert('That is MORE than expected (' + target + '). Double-check the count.'); } else if (!orderComplete()) beep(true);
       resolveShort(l, 'item found — counted ' + n);
@@ -945,14 +953,69 @@ const App = (() => {
     pad.appendChild(ok);
   }
 
-  function closeSheet() { $('sheetWrap').classList.remove('open'); sheetLineIdx = -1; sheetLotIdx = -1; setTimeout(focusWedge, 50); }
+  /* ---------- a count needs a scanned label (or the office's OK) ----------
+     The gun checks the product by its label. A count typed for a lot is accepted only after a label from that lot was
+     scanned on this order. If a label will not scan, the picker asks the office: the bridge emails the office, and the lot
+     unlocks here when the office allows it. Typing the lot number by hand does not count as a scan. */
+  const canCount = a => !!(a.seen || a.allow === 'allowed');
+  let needScan = null;                                                   // { li, ai } while the sheet is asking for a label scan
+  function showNeedScan(ai) {
+    const li = sheetLineIdx, l = order.lines[li], a = l.allocs[ai];
+    needScan = { li, ai }; sheetLotIdx = ai;
+    $('qtyDisplay').style.display = 'none'; $('qtyPad').style.display = 'none';
+    $('sheetMeta').textContent = 'Lot ' + tail(a.barcodes[0]) + ' — scan a label from this lot before entering a count.';
+    const actions = $('sheetActions'); actions.innerHTML = '';
+    const note = document.createElement('div'); note.className = 'tiny'; note.style.cssText = 'padding:10px 12px;border-radius:10px;background:var(--warn-bg,#fef3c7);color:var(--warn,#b45309);font-weight:700;line-height:1.4';
+    const at = a.allowAt ? new Date(a.allowAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+    note.textContent = a.allow === 'pending' ? 'The office was asked' + (at ? ' at ' + at : '') + '. Waiting for the answer. You can close this and keep picking other lines; scanning a label from this lot also works.'
+      : a.allow === 'refused' ? 'The office said NO to a count without a scan. Scan a label from this lot, or mark the line short.'
+      : 'Scan one unit of this lot now. The gun has to see the label to check the product.';
+    actions.appendChild(note);
+    const btn = (label, cls, fn) => { const b = document.createElement('button'); b.className = 'btn ' + cls; b.textContent = label; b.onclick = fn; actions.appendChild(b); return b; };
+    if (a.allow === 'pending') btn('Check for the answer', 'primary', async () => { await pollOffice(true); });
+    else btn(a.allow === 'refused' ? 'Ask the office again' : 'Label won\'t scan? Ask the office', '', async function () {
+      this.disabled = true; this.textContent = 'Asking the office…';
+      try {
+        const r = await bridge('/api/override/request', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orderNo: order.orderNo, customer: order.customer, product: l.name, lot: a.barcodes[0], qty: a.qty, picker: state.picker, again: a.allow === 'refused' }) });
+        a.allow = r.status; a.allowAt = Date.parse(r.at) || Date.now(); save(); renderPick();
+      } catch (e) { if (e.message !== 'Sign in required.') alert('Could not ask the office: ' + e.message); }
+      if (needScan && needScan.li === li && needScan.ai === ai && $('sheetWrap').classList.contains('open')) showQtyPad(ai);
+    });
+    btn('Close', '', closeSheet);
+  }
+  // The office's answers for this order (asked every few seconds while a request is waiting).
+  let pollingOffice = false;
+  async function pollOffice(loud) {
+    if (pollingOffice || !order || !$('scr-pick').classList.contains('active')) return;
+    const waiting = []; order.lines.forEach((l, li) => l.allocs.forEach((a, ai) => { if (a.allow === 'pending') waiting.push({ l, li, a, ai }); }));
+    if (!waiting.length) return;
+    pollingOffice = true;
+    try {
+      const r = await bridge('/api/override?order=' + encodeURIComponent(order.orderNo));
+      let changed = false;
+      for (const w of waiting) {
+        const reqs = (r.requests || []).filter(x => w.a.barcodes.includes(x.lot)), ans = reqs[reqs.length - 1];
+        if (!ans || ans.status === 'pending') continue;
+        w.a.allow = ans.status; changed = true;
+        const ok = ans.status === 'allowed';
+        result(ok, ok ? 'Office says OK' : 'Office says NO', w.l.name + (ok ? ' — enter the count' : ' — scan a label or mark it short')); beep(ok);
+        if (needScan && needScan.li === w.li && needScan.ai === w.ai && $('sheetWrap').classList.contains('open')) showQtyPad(w.ai);
+      }
+      if (changed) { save(); renderPick(); }
+      else if (loud) { $('lastScan').textContent = 'No answer from the office yet.'; }
+    } catch (e) { if (loud && e.message !== 'Sign in required.') $('lastScan').textContent = '✕ ' + e.message; }
+    finally { pollingOffice = false; }
+  }
+  setInterval(() => pollOffice(false), 8000);
+
+  function closeSheet() { $('sheetWrap').classList.remove('open'); sheetLineIdx = -1; sheetLotIdx = -1; needScan = null; setTimeout(focusWedge, 50); }
   function openKeyEntry() {
     const f = $('keyForm'); f.classList.toggle('open');
     if (f.classList.contains('open')) $('keyIn').focus(); else { $('keyIn').blur(); setTimeout(focusWedge, 50); }
   }
   function submitKeyEntry() {
     const v = $('keyIn').value.trim(); $('keyIn').value = '';
-    if (v) handleScan(v);
+    if (v) handleScan(v, true);
     $('keyIn').focus();
   }
 

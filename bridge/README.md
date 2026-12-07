@@ -362,6 +362,16 @@ events queue on the gun and send when it reconnects.
 - **Reports page:** open `http://<bridge-pc>:8080/reports` on any PC or phone. Shows orders verified,
   units picked, scans, rejected scans and average minutes per order, by day and by order, plus the
   full event log. Today / 7 days / 30 days / custom range, and a Download CSV button.
+- **A count needs a scanned label.** The gun accepts a typed count for a lot only after a label from
+  that lot was scanned on the order (that scan is how it checks the product). Typing the lot number by
+  hand does not count as a scan. If a label will not scan, the picker taps **Label won't scan? Ask the
+  office** on the gun: the bridge emails the office one message with an **Allow or refuse** button
+  (`/reports?override=<id>&k=<key>`), and the gun unlocks that lot within a few seconds of Allow. The
+  answer needs the key in the emailed link, so it cannot be given from the gun. Requests are kept in
+  `data/overrides.json` and logged (`label_checked`, `override_requested`, `override_allowed`,
+  `override_refused`; `count_set` says "label scanned" or "office override"). Lines with no lot
+  allocated are not affected. API: `POST /api/override/request`, `GET /api/override`,
+  `POST /api/override/decide {id, k, allow}`.
 - **Find an order** (top of the reports page, or `/reports?order=16446`): type an order number or part
   of a store name to see everything on file for that order from any date. "Lines" shows how each line
   was confirmed and when (every unit scanned / label scanned then count typed / count typed with NO
