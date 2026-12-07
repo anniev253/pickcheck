@@ -141,6 +141,10 @@
       </div>
     </div>
   </div>
+  <div class="notice" id="csBox" style="margin:10px 0 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+    <div style="flex:1;min-width:240px"><div style="font-weight:700">Gun: a count needs a scanned label</div><div class="muted" id="csText">Checking…</div></div>
+    <button class="range-btn secondary" id="csBtn" style="display:none"></button>
+  </div>
   <div class="notice" id="ccBox" style="margin:10px 0 0">
     <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <div style="flex:1;min-width:240px"><div style="font-weight:700">Morning CCRS manifest check</div><div class="muted" id="ccText">Checking…</div></div>
@@ -332,6 +336,23 @@
   $('mfPreview').onclick = () => mfRun('preview');
   $('mfLive').onclick = () => mfRun('live');
   mfStatus();
+
+  /* ---- gun: a count needs a scanned label ---- */
+  async function csStatus(known) {
+    try {
+      const on = typeof known === 'boolean' ? known : !!(await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json())).countNeedsScan;
+      $('csText').textContent = on ? 'ON. The gun accepts a typed count for a lot only after a label from that lot was scanned. If a label will not scan, the picker asks from the gun and you get an email with an Allow or refuse button.'
+        : 'Off. The picker can type a count without scanning a label. Turn it on to make the gun check the product first.';
+      $('csBtn').style.display = ''; $('csBtn').textContent = on ? 'Turn off' : 'Turn on'; $('csBtn').dataset.on = on ? '1' : '';
+    } catch (e) { $('csText').textContent = 'Could not read the setting: ' + e.message; }
+  }
+  $('csBtn').onclick = async () => {
+    const on = !$('csBtn').dataset.on; $('csBtn').disabled = true;
+    try { const r = await post('/api/settings/count-scan', { on }); await csStatus(r.countNeedsScan); $('csText').textContent += ' The gun picks this up within a minute.'; }
+    catch (e) { $('csText').textContent = 'Could not save: ' + e.message; }
+    $('csBtn').disabled = false;
+  };
+  csStatus();
 
   /* ---- morning CCRS manifest check ---- */
   let ccPoll = null, ccFilled = false;

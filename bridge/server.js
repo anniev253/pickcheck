@@ -56,6 +56,7 @@ function loadConfig() {
   if (!/^(off|preview|live)$/.test(out.manifest.mode)) out.manifest.mode = 'preview';
   // Morning CCRS manifest check (Mon-Thu): re-submit CCRS data for manifested orders whose CCRS manifest never arrived.
   // mode: "preview" (default: reports what is missing, re-submits nothing), "live", or "off".
+  out.countNeedsScan = c.countNeedsScan === true;   // the gun refuses a typed count until a label from the lot was scanned (switch on /admin; off until turned on)
   out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, inbox: 'info@oleumlabs.com', maxPerRun: 30 }, c.ccrs || {});
   if (!/^(off|preview|live)$/.test(out.ccrs.mode)) out.ccrs.mode = 'preview';
   return out;
@@ -404,7 +405,7 @@ function orderLog(q) {
     else if (e.event === 'override_requested') l.notes.push('office asked for a count without a scan');
     else if (e.event === 'override_allowed') { l.allowed = true; l.notes.push('office allowed it'); }
     else if (e.event === 'override_refused') l.notes.push('office refused');
-    else if (e.event === 'count_set') l.counted = { at: e.timestamp, from: e.before, to: e.after, scansBefore: l.scans + l.checks, override: /office override/.test(e.detail || '') };
+    else if (e.event === 'count_set') l.counted = { at: e.timestamp, from: e.before, to: e.after, scansBefore: l.scans + l.checks, override: /office override/.test(e.detail || ''), noScan: /no label scanned/.test(e.detail || '') };
     else if (e.event === 'line_short') l.short = { at: e.timestamp, found: e.before, of: e.target };
     else if (e.event === 'line_unshort') { l.short = null; l.notes.push(e.picker === 'office' ? 'shortage cleared by the office' : 'units found later'); }
     else if (e.event === 'line_reset') { l.scans = 0; l.counted = null; l.short = null; l.notes.push('line reset'); }
@@ -412,7 +413,7 @@ function orderLog(q) {
   for (const l of lines.values()) {
     // Before the gun required a scan (Dec 2026) it did not record a scan that only opened the count pad, so an old count with
     // no scan on record may still have had one; hence "no label scan on record".
-    l.how = l.short ? 'declared short' : l.counted ? (l.counted.override ? 'count typed, allowed by the office (no label scanned)' : l.counted.scansBefore ? 'label scanned, then count typed' : 'count typed, no label scan on record')
+    l.how = l.short ? 'declared short' : l.counted ? (l.counted.override ? 'count typed, allowed by the office (no label scanned)' : l.counted.scansBefore ? 'label scanned, then count typed' : l.counted.noScan ? 'count typed, NO label scanned' : 'count typed, no label scan on record')
       : l.scans ? 'every unit scanned' : l.typed ? 'lot number typed by hand for every unit' : 'no pick recorded';
     if (l.typed && (l.scans || l.counted)) l.notes.push(l.typed + ' entered by typing the lot number');
     l.flag = !l.short && ((!!l.counted && (!l.counted.scansBefore || l.counted.override)) || (!l.counted && !l.scans && l.typed > 0));
@@ -1727,7 +1728,7 @@ const server = http.createServer(async (req, res) => {
       if (!authorized(req, url)) return send(res, 401, { ok: true, bridge: 'pickcheck', signInRequired: true });
       return send(res, 200, {
         ok: true, bridge: 'pickcheck', loggedIn: !!token && tokenExp > Date.now(),
-        sessionUntil: token ? new Date(tokenExp).toISOString() : null, user: cfg.cultiveraUsername, lastError, keyRequired: !!cfg.accessKey, pickerName: cfg.pickerName,
+        sessionUntil: token ? new Date(tokenExp).toISOString() : null, user: cfg.cultiveraUsername, lastError, keyRequired: !!cfg.accessKey, pickerName: cfg.pickerName, countNeedsScan: !!cfg.countNeedsScan,
         locations: locations ? locations.status() : null, version: currentVersion(), startedAt: STARTED_AT, erp: erp.status(),
       });
     }
@@ -1745,7 +1746,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const events = sanitizeEvents(body.events);
         if (events.length) { appendEvents(events); lastEventAt = Date.now(); }
-        send(res, 200, { ok: true, stored: events.length });
+        send(res, 200, { ok: true, stored: events.length, countNeedsScan: !!cfg.countNeedsScan });   // the gun learns the switch with every batch
         // After answering the gun: email shortages to the office, and mark completed orders as Picked in the ERP.
         for (const e of events) if (e.event === 'line_short') notify.shortage(e).catch(() => {});   // one email per shortage; finishing the order is only logged
         if (cfg.erp.enabled) {
@@ -1936,6 +1937,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/order-log') return send(res, 200, orderLog(url.searchParams.get('q')));
       // Count without a scanned label: the gun asks, the office decides from the emailed link, the gun reads the answer.
+      if (req.method === 'POST' && p === '/api/settings/count-scan') { const b = await readBody(req); const on = b.on === true; saveConfigPatch({ countNeedsScan: on }); cfg.countNeedsScan = on; log('Count needs a scanned label: ' + (on ? 'ON' : 'off')); return send(res, 200, { countNeedsScan: on }); }
       if (req.method === 'POST' && p === '/api/override/request') return send(res, 200, await overrides.request(await readBody(req)));
       if (req.method === 'POST' && p === '/api/override/decide') { const b = await readBody(req); return send(res, 200, overrides.decide(b.id, b.k, b.allow === true)); }
       if (isGet && p === '/api/override') {

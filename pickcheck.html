@@ -495,7 +495,7 @@ const App = (() => {
     try {
       const r = await fetch('/api/events', { method: 'POST', keepalive: true, credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events: batch }) });
-      if (r.ok) { state.queue.splice(0, batch.length); save(); lastFlushOk = Date.now(); flushProblem = ''; }
+      if (r.ok) { const j = await r.json().catch(() => ({})); if (typeof j.countNeedsScan === 'boolean') state.countNeedsScan = j.countNeedsScan; state.queue.splice(0, batch.length); save(); lastFlushOk = Date.now(); flushProblem = ''; }
       else if (r.status === 401) { flushProblem = 'signed out'; }
       else { const j = await r.json().catch(() => ({})); flushProblem = j.error || ('server ' + r.status); if (r.status === 400) { state.queue.splice(0, batch.length); save(); } }   // a bad batch must not block the rest
     } catch (e) { flushProblem = 'no connection'; }
@@ -530,6 +530,7 @@ const App = (() => {
     try {
       const h = await bridge('/api/health');
       if (!state.picker && h.pickerName) { state.picker = h.pickerName; save(); }
+      if (typeof h.countNeedsScan === 'boolean' && state.countNeedsScan !== h.countNeedsScan) { state.countNeedsScan = h.countNeedsScan; save(); }
       renderPickerName();
       const loc = h.locations ? (h.locations.lastError ? ' · locations: ' + h.locations.lastError : ' · locations: ' + h.locations.rows + ' rows') : '';
       $('healthDot').className = 'dot ' + (h.loggedIn ? 'ok' : 'bad');
@@ -941,7 +942,7 @@ const App = (() => {
     ok.onclick = () => {
       const n = parseInt(qtyBuffer, 10); if (isNaN(n)) return;
       const before = ai >= 0 ? l.allocs[ai].picked : (l.manual || 0);
-      logEvent('count_set', { product: l.name, lot: ai >= 0 ? l.allocs[ai].barcodes[0] : '', before, after: n, target, detail: ai < 0 ? 'line not allocated' : l.allocs[ai].seen ? 'label scanned' : 'office override' });
+      logEvent('count_set', { product: l.name, lot: ai >= 0 ? l.allocs[ai].barcodes[0] : '', before, after: n, target, detail: ai < 0 ? 'line not allocated' : l.allocs[ai].seen ? 'label scanned' : l.allocs[ai].allow === 'allowed' ? 'office override' : 'no label scanned' });
       if (ai >= 0) { l.allocs[ai].picked = n; l.mode = 'count'; } else { l.manual = n; }
       if (n > target) { beep(false); alert('That is MORE than expected (' + target + '). Double-check the count.'); } else if (!orderComplete()) beep(true);
       resolveShort(l, 'item found — counted ' + n);
@@ -957,7 +958,7 @@ const App = (() => {
      The gun checks the product by its label. A count typed for a lot is accepted only after a label from that lot was
      scanned on this order. If a label will not scan, the picker asks the office: the bridge emails the office, and the lot
      unlocks here when the office allows it. Typing the lot number by hand does not count as a scan. */
-  const canCount = a => !!(a.seen || a.allow === 'allowed');
+  const canCount = a => !state.countNeedsScan || !!(a.seen || a.allow === 'allowed');   // the rule is switched on and off on the bridge's admin page
   let needScan = null;                                                   // { li, ai } while the sheet is asking for a label scan
   function showNeedScan(ai) {
     const li = sheetLineIdx, l = order.lines[li], a = l.allocs[ai];
@@ -1007,6 +1008,7 @@ const App = (() => {
     finally { pollingOffice = false; }
   }
   setInterval(() => pollOffice(false), 8000);
+  setInterval(() => { if (document.visibilityState === 'visible') fetch('/api/health', { credentials: 'same-origin' }).then(r => r.ok ? r.json() : {}).then(h => { if (typeof h.countNeedsScan === 'boolean' && state.countNeedsScan !== h.countNeedsScan) { state.countNeedsScan = h.countNeedsScan; save(); } }).catch(() => {}); }, 60000);
 
   function closeSheet() { $('sheetWrap').classList.remove('open'); sheetLineIdx = -1; sheetLotIdx = -1; needScan = null; setTimeout(focusWedge, 50); }
   function openKeyEntry() {

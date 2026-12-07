@@ -362,7 +362,8 @@ events queue on the gun and send when it reconnects.
 - **Reports page:** open `http://<bridge-pc>:8080/reports` on any PC or phone. Shows orders verified,
   units picked, scans, rejected scans and average minutes per order, by day and by order, plus the
   full event log. Today / 7 days / 30 days / custom range, and a Download CSV button.
-- **A count needs a scanned label.** The gun accepts a typed count for a lot only after a label from
+- **A count needs a scanned label** (switch on `/admin`, config `countNeedsScan`, off until turned on; the gun
+  picks a change up within a minute). When on, the gun accepts a typed count for a lot only after a label from
   that lot was scanned on the order (that scan is how it checks the product). Typing the lot number by
   hand does not count as a scan. If a label will not scan, the picker taps **Label won't scan? Ask the
   office** on the gun: the bridge emails the office one message with an **Allow or refuse** button
