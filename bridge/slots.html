@@ -1,0 +1,268 @@
+<title>Oleum Orders · Slots</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&family=Nunito+Sans:wght@400;500;600;700;800&display=swap">
+<style>
+  :root{
+    --navy:#223549; --gold:#c0a341; --gold-400:#d4b84e; --gold-600:#a08a30;
+    --ground:#f0f2f5; --surface:#fff; --surface-2:#f8fafc; --surface-3:#e8ecf0; --line:#dbe3ec;
+    --text:#1a1d21; --text-2:#64748b; --muted:#94a3b8;
+    --go:#16a34a; --go-bg:#dcfce7; --warn:#b45309; --warn-bg:#fef3c7; --err:#dc2626; --err-bg:#fee2e2;
+    --sans:"Nunito Sans",Inter,system-ui,-apple-system,sans-serif; --head:"Nunito","Nunito Sans",system-ui,sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--ground);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+  .appbar{height:52px;background:var(--navy);color:#fff;display:flex;align-items:center;gap:12px;padding:0 20px}
+  .appbar img{height:22px;width:auto;display:block}
+  .appbar .eyebrow{font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--gold-400);font-weight:700;margin-top:2px}
+  .appbar nav{margin-left:auto;display:flex;gap:16px}
+  .appbar a{color:#cbd5e1;text-decoration:none;font-size:13px;font-weight:600}
+  .appbar a:hover{color:#fff}
+  .appbar a.on{color:#fff;border-bottom:2px solid var(--gold-400);padding-bottom:2px}
+  .wrap{max-width:1100px;margin:0 auto;padding:20px 20px 60px}
+  h1,h2{font-family:var(--head);font-weight:800;letter-spacing:-.01em;margin:0;color:var(--navy)}
+  h1{font-size:24px}
+  h2{font-size:17px;margin:26px 0 10px}
+  .totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:16px}
+  .tot{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+  .tot .k{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-2)}
+  .tot .v{font-family:var(--head);font-size:28px;font-weight:800;font-variant-numeric:tabular-nums;margin-top:2px;color:var(--navy)}
+  .tot.bad .v{color:var(--warn)}
+  .tablewrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+  td.wrapcell{white-space:normal;min-width:220px}
+  th{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-2);background:var(--surface-2)}
+  td.n,th.n{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  .slot{font-family:var(--head);font-weight:800;color:var(--navy)}
+  .bc{font-family:var(--mono);color:var(--text-2)} .bc b{color:var(--text)}
+  .pill{font-size:12px;font-weight:700;padding:2px 10px;border-radius:99px;background:var(--surface-3);color:var(--text-2)}
+  .pill.ok{background:var(--go-bg);color:var(--go)} .pill.warn{background:var(--warn-bg);color:var(--warn)} .pill.err{background:var(--err-bg);color:var(--err)}
+  .empty{color:var(--muted);padding:18px;text-align:center}
+  .muted{color:var(--text-2)}
+  .notice{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-top:16px}
+  .btn{font-family:var(--sans);font-size:13px;font-weight:700;padding:8px 14px;border-radius:8px;background:var(--gold);color:#fff;border:1px solid var(--gold);cursor:pointer}
+  .btn.secondary{background:var(--surface);color:var(--navy);border-color:var(--line)}
+  .btn.small{padding:4px 10px;font-size:12px}
+  .btn:disabled{opacity:.5;cursor:default}
+  input[type=text],select{font-family:var(--sans);font-size:13px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+  input.mini{padding:4px 8px;width:120px;font-size:12px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  details.area{margin-top:10px}
+  details.area > summary{cursor:pointer;font-family:var(--head);font-weight:800;font-size:15px;color:var(--navy);padding:8px 2px;list-style-position:inside}
+  details.area > summary span{font-family:var(--sans);font-weight:600;font-size:13px;color:var(--text-2);margin-left:8px}
+  #msg{position:sticky;top:0;z-index:5;margin-top:12px;padding:10px 14px;border-radius:10px;font-weight:700;display:none}
+  #msg.ok{display:block;background:var(--go-bg);color:var(--go)} #msg.err{display:block;background:var(--err-bg);color:var(--err)}
+  #printArea{display:none}
+  @media print{
+    body{background:#fff}
+    .appbar,.wrap{display:none !important}
+    #printArea{display:grid;grid-template-columns:repeat(3,1fr);gap:0}
+    .label{border:1px dashed #bbb;padding:10px 12px 8px;text-align:center;break-inside:avoid;page-break-inside:avoid}
+    .label .code{font-family:Arial,Helvetica,sans-serif;font-weight:900;font-size:30px;letter-spacing:.02em;line-height:1.1}
+    .label .where{font-family:Arial,Helvetica,sans-serif;font-size:10px;color:#444;margin-bottom:4px}
+    .label svg{width:100%;height:54px;display:block}
+  }
+</style>
+
+<div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Slots</span><nav><a href="/reports">Reports</a><a href="/slots" class="on">Slots</a><a href="/admin">Admin</a><a href="/">Pick app</a></nav></div>
+<div class="wrap">
+  <h1>Slot map</h1>
+  <div class="muted" style="margin-top:4px">Where every lot sits. One lot per slot. A slot empties when its lot is moved, taken out by hand, or its count reaches 0 in Cultivera.</div>
+  <div id="msg"></div>
+  <div class="notice" id="modeBox" style="display:none">
+    <div class="row"><div style="flex:1;min-width:240px"><b id="modeTitle"></b><div class="muted" id="modeText"></div></div><button class="btn secondary" id="modeBtn"></button></div>
+  </div>
+  <div class="totals" id="totals"></div>
+  <div class="muted" id="stockLine" style="margin-top:8px"></div>
+
+  <h2>Lots in stock with no slot <span class="pill" id="unCount"></span></h2>
+  <div class="row" style="margin-bottom:8px"><input type="text" id="unFilter" placeholder="Filter by product, line or barcode" style="flex:1;max-width:360px"></div>
+  <div class="tablewrap"><table id="unTable"></table></div>
+
+  <h2>Slots by area</h2>
+  <div class="row" style="margin-bottom:4px"><input type="text" id="slFilter" placeholder="Filter by slot, product or barcode" style="flex:1;max-width:360px"><label class="muted"><input type="checkbox" id="slEmptyOnly"> empty slots only</label></div>
+  <div id="areas"></div>
+
+  <h2>Add slots</h2>
+  <div class="notice" style="margin-top:0">
+    <div class="row">
+      <input type="text" id="addArea" placeholder="Area, e.g. Honey Crystal" list="areaList" style="width:220px"><datalist id="areaList"></datalist>
+      <input type="text" id="addCodes" placeholder="Slot names, e.g. HC 01-36 or SC 1A, SC 1B" style="flex:1;min-width:240px">
+      <button class="btn" id="addBtn">Add</button>
+    </div>
+    <div class="muted" style="margin-top:6px">A range like <b>HC 01-36</b> adds HC 01 to HC 36. An empty slot can be removed from its row.</div>
+  </div>
+
+  <h2>Slot labels</h2>
+  <div class="notice" style="margin-top:0">
+    <div class="row"><select id="lblArea"></select><button class="btn secondary" id="lblBtn">Print labels</button><span class="muted">One barcode label per slot, three across on plain paper. The gun reads them on its Slots screen.</span></div>
+  </div>
+
+  <h2>Read the Inventory Key workbook into the map</h2>
+  <div class="notice" style="margin-top:0" id="wbBox">
+    <div class="muted">Adds every slot on the workbook, and places each row whose barcode points at exactly one lot in stock. It never moves or overwrites a lot that is already on the map. Look at the preview first.</div>
+    <div class="row" style="margin-top:10px"><button class="btn secondary" id="wbPreview">Preview</button><label class="muted"><input type="checkbox" id="wbNames"> also place rows that have no barcode when exactly one lot in stock has that name</label><button class="btn" id="wbApply" disabled>Apply</button><span id="wbSummary" style="font-weight:700"></span></div>
+    <div class="tablewrap" id="wbWrap" style="margin-top:10px;display:none;max-height:420px;overflow:auto"><table id="wbTable"></table></div>
+  </div>
+
+  <h2>Recent changes</h2>
+  <div class="tablewrap"><table id="logTable"></table></div>
+</div>
+<div id="printArea"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const bcHtml = bc => '<span class="bc" title="' + esc(bc) + '">…<b>' + esc(bc.slice(-6)) + '</b></span>';
+  const when = iso => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+  const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read' };
+  let view = null, me = 'Office';
+
+  function say(text, good) { const m = $('msg'); m.textContent = text; m.className = good ? 'ok' : 'err'; clearTimeout(say.t); say.t = setTimeout(() => { m.className = ''; }, good ? 5000 : 12000); }
+  async function call(path, body) {
+    const r = await fetch(path, body ? { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { credentials: 'same-origin', cache: 'no-store' });
+    const j = await r.json().catch(() => ({ error: 'The bridge sent an unreadable answer (' + r.status + ').' }));
+    if (r.status === 401) throw new Error('Sign in on the pick app first, then come back to this page.');
+    if (!r.ok) throw new Error(j.error || ('Error ' + r.status));
+    return j;
+  }
+
+  async function load(refresh) {
+    try { view = await call('/api/slots' + (refresh ? '?refresh=1' : '')); render(); }
+    catch (e) { say(e.message, false); }
+  }
+
+  function render() {
+    const v = view, c = v.counts;
+    $('modeBox').style.display = 'block';
+    $('modeTitle').textContent = v.use ? 'Pick lists read their locations from this slot map.' : 'Pick lists still read their locations from the Inventory Key workbook.';
+    $('modeText').textContent = v.use ? 'A lot with no slot shows only its product line on the gun.' : 'Fill in and check the map first. Switching over is one button, and it can be switched back.';
+    $('modeBtn').textContent = v.use ? 'Go back to the workbook' : 'Switch pick lists to the slot map';
+    $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty], ['Lots with no slot', c.unplaced, c.unplaced > 0], ['In a slot, gone from stock', c.gone, c.gone > 0]]
+      .map(([k, n, bad]) => '<div class="tot' + (bad ? ' bad' : '') + '"><div class="k">' + k + '</div><div class="v">' + n + '</div></div>').join('');
+    $('stockLine').innerHTML = v.stock ? 'Stock read from Cultivera ' + esc(when(v.stock.at)) + ': ' + v.stock.lots + ' lots on hand (for sale, or waiting to be picked for one of ' + v.stock.orders + ' open orders). <a href="#" id="again">Read again</a>'
+      : '<span style="color:var(--err);font-weight:700">Cultivera could not be read: ' + esc(v.stockError) + '</span> <a href="#" id="again">Try again</a>';
+    $('again').onclick = e => { e.preventDefault(); $('stockLine').textContent = 'Reading Cultivera…'; load(true); };
+    $('unCount').textContent = c.unplaced;
+    const empties = []; v.areas.forEach(a => a.slots.forEach(s => { if (!s.lot) empties.push(s.code); }));
+    $('areaList').innerHTML = v.areas.map(a => '<option value="' + esc(a.name) + '">').join('');
+    $('lblArea').innerHTML = '<option value="">Every area (' + c.slots + ' labels)</option>' + v.areas.map(a => '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (' + a.slots.length + ')</option>').join('');
+    let dl = $('emptyList'); if (!dl) { dl = document.createElement('datalist'); dl.id = 'emptyList'; document.body.appendChild(dl); }
+    dl.innerHTML = empties.map(x => '<option value="' + esc(x) + '">').join('');
+    renderUnplaced(); renderAreas(); renderLog();
+    $('wbBox').style.display = v.workbook ? 'block' : 'none';
+  }
+
+  function renderUnplaced() {
+    const q = $('unFilter').value.trim().toLowerCase();
+    const rows = view.unplaced.filter(l => !q || (l.product + ' ' + l.line + ' ' + l.barcode).toLowerCase().includes(q));
+    $('unTable').innerHTML = !view.unplaced.length ? '<tr><td class="empty">' + (view.stock ? 'Every lot in stock has a slot.' : 'Stock has not been read.') + '</td></tr>'
+      : '<tr><th>Product</th><th>Line</th><th>Lot</th><th class="n">For sale</th><th class="n">To pick</th><th>Put in slot</th></tr>' +
+        rows.map(l => '<tr><td>' + esc(l.product) + '</td><td class="muted">' + esc(l.line) + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td>' +
+          '<td><input type="text" class="mini" list="emptyList" placeholder="slot" data-lot="' + esc(l.barcode) + '"> <button class="btn small" data-put="' + esc(l.barcode) + '">Put</button></td></tr>').join('') +
+        (rows.length ? '' : '<tr><td colspan="6" class="empty">Nothing matches the filter.</td></tr>');
+  }
+
+  function renderAreas() {
+    const q = $('slFilter').value.trim().toLowerCase(), only = $('slEmptyOnly').checked;
+    const open = new Set([...document.querySelectorAll('details.area[open]')].map(d => d.dataset.area));
+    const first = !document.querySelector('details.area');
+    $('areas').innerHTML = !view.areas.length ? '<div class="notice empty">No slots yet. Add them below, or read the workbook.</div>' : view.areas.map(a => {
+      const rows = a.slots.filter(s => (!only || !s.lot) && (!q || (s.code + ' ' + (s.lot ? s.lot.product + ' ' + s.lot.barcode : '')).toLowerCase().includes(q)));
+      const filled = a.slots.filter(s => s.lot).length;
+      return '<details class="area" data-area="' + esc(a.name) + '"' + (open.has(a.name) || q || only || (first && view.areas.length <= 3) ? ' open' : '') + '><summary>' + esc(a.name || 'No area') + '<span>' + filled + ' of ' + a.slots.length + ' filled</span></summary>' +
+        '<div class="tablewrap"><table><tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">For sale</th><th class="n">To pick</th><th>Put there</th><th></th></tr>' +
+        (rows.length ? rows.map(s => {
+          if (!s.lot) return '<tr><td class="slot">' + esc(s.code) + '</td><td class="muted" colspan="5">empty <input type="text" class="mini" placeholder="lot barcode or last digits" style="width:190px;margin-left:10px" data-slot="' + esc(s.code) + '"> <button class="btn small" data-fill="' + esc(s.code) + '">Put</button></td>' +
+            '<td><button class="btn small secondary" data-remove="' + esc(s.code) + '">Remove slot</button></td></tr>';
+          const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">not listed in Cultivera yet</span>') : '';
+          return '<tr><td class="slot">' + esc(s.code) + '</td><td>' + esc(l.product) + flag + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td><td class="muted">' + esc(when(l.at)) + ' · ' + esc(l.by || '') + '</td>' +
+            '<td><button class="btn small secondary" data-clear="' + esc(s.code) + '">Empty</button></td></tr>';
+        }).join('') : '<tr><td colspan="7" class="empty">Nothing matches.</td></tr>') + '</table></div></details>';
+    }).join('');
+  }
+
+  function renderLog() {
+    $('logTable').innerHTML = !view.log.length ? '<tr><td class="empty">No changes yet.</td></tr>'
+      : '<tr><th>When</th><th>Who</th><th>What</th><th>Slot</th><th>Product</th><th>Lot</th><th>Note</th></tr>' +
+        view.log.map(x => '<tr><td>' + esc(when(x.at)) + '</td><td>' + esc(x.by) + '</td><td>' + esc(WHAT[x.what] || x.what) + '</td><td class="slot">' + esc(x.slot) + '</td><td>' + esc(x.product) + '</td><td>' + (x.lot ? bcHtml(x.lot) : '') + '</td><td class="muted wrapcell">' + esc(x.detail) + '</td></tr>').join('');
+  }
+
+  async function put(slot, lot, extra) {
+    if (!slot || !lot) return say('Type the slot and the lot first.', false);
+    try {
+      const r = await call('/api/slots/put', Object.assign({ slot, lot, by: me, how: 'office' }, extra || {}));
+      if (r.occupied) { if (confirm(r.slot.code + ' holds ' + r.slot.lot.product + '.\n\nTake that out and put ' + r.lot.product + ' there instead?')) return put(slot, lot, Object.assign({}, extra, { replace: true })); return; }
+      if (r.notListed) { if (confirm('Cultivera does not list lot ' + r.lot.barcode + ' (nothing for sale, not on an open order).\n\nPut it in ' + r.slot.code + ' anyway? It will be left alone until Cultivera lists it.')) return put(slot, lot, Object.assign({}, extra, { force: true })); return; }
+      say(r.same ? r.slot.code + ' already holds that lot.' : r.slot.lot.product + ' is in ' + r.slot.code + (r.movedFrom ? ' (moved from ' + r.movedFrom + ')' : '') + '.', true);
+      load();
+    } catch (e) { say(e.message, false); }
+  }
+
+  document.addEventListener('click', async e => {
+    const t = e.target.closest('button'); if (!t) return;
+    const d = t.dataset;
+    try {
+      if (d.put) { const inp = document.querySelector('input[data-lot="' + d.put + '"]'); return put(inp.value.trim(), d.put); }
+      if (d.fill) { const inp = document.querySelector('input[data-slot="' + CSS.escape(d.fill) + '"]'); return put(d.fill, inp.value.trim()); }
+      if (d.clear) { const s = findSlot(d.clear); if (!confirm('Take ' + s.lot.product + ' out of ' + s.code + '?\n\nThe lot will show under "Lots in stock with no slot" until it is put somewhere.')) return; const r = await call('/api/slots/clear', { slot: d.clear, by: me }); say(d.clear + ' is empty.', true); return load(); }
+      if (d.remove) { if (!confirm('Remove the slot ' + d.remove + ' from the map?')) return; await call('/api/slots/remove', { slot: d.remove, by: me }); say(d.remove + ' removed.', true); return load(); }
+    } catch (err) { say(err.message, false); }
+  });
+  document.addEventListener('keydown', e => { if (e.key !== 'Enter' || !e.target.matches('input.mini')) return; const b = e.target.parentElement.querySelector('button'); if (b) b.click(); });
+  const findSlot = code => { for (const a of view.areas) for (const s of a.slots) if (s.code === code) return s; return null; };
+
+  $('unFilter').oninput = renderUnplaced; $('slFilter').oninput = renderAreas; $('slEmptyOnly').onchange = renderAreas;
+  $('addBtn').onclick = async () => {
+    try { const r = await call('/api/slots/add', { area: $('addArea').value, codes: $('addCodes').value, by: me }); say(r.added + ' slot' + (r.added === 1 ? '' : 's') + ' added' + (r.skipped.length ? '; already on the map: ' + r.skipped.join(', ') : '') + '.', r.added > 0); if (r.added) $('addCodes').value = ''; load(); }
+    catch (e) { say(e.message, false); }
+  };
+  $('modeBtn').onclick = async () => {
+    const to = !view.use;
+    if (!confirm(to ? 'Switch pick lists to the slot map?\n\nThe gun will show each lot\'s slot from this page. A lot with no slot will show only its product line. The workbook is no longer read for pick lists.' : 'Go back to the workbook for pick-list locations?')) return;
+    try { await call('/api/settings/slot-map', { use: to }); say(to ? 'Pick lists now read the slot map.' : 'Pick lists read the workbook again.', true); load(); } catch (e) { say(e.message, false); }
+  };
+
+  /* ---------- workbook ---------- */
+  const ACT = { place: ['ok', 'Place'], name: ['warn', 'By name'], check: ['err', 'Check'], kept: ['', 'Already on the map'], empty: ['', 'Empty slot'] };
+  async function workbook(apply) {
+    $('wbSummary').textContent = apply ? 'Applying…' : 'Reading the workbook…';
+    try {
+      const r = await call('/api/slots/import', { apply, byName: $('wbNames').checked, by: me });
+      const c = r.counts;
+      $('wbSummary').textContent = apply ? r.created + ' slots added, ' + r.placed + ' lots placed.' : c.rows + ' rows: ' + c.place + ' to place by barcode, ' + c.name + ' matched by name only, ' + c.check + ' to check, ' + c.kept + ' already on the map, ' + c.empty + ' empty.';
+      const order = ['check', 'name', 'place', 'kept', 'empty'];
+      $('wbTable').innerHTML = '<tr><th></th><th>Area</th><th>Slot</th><th>Item on the workbook</th><th>Barcode</th><th>Lot in stock</th><th>Note</th></tr>' +
+        r.rows.slice().sort((a, b) => order.indexOf(a.action) - order.indexOf(b.action)).map(x => '<tr><td><span class="pill ' + ACT[x.action][0] + '">' + (x.done ? 'Placed' : ACT[x.action][1]) + '</span></td><td>' + esc(x.area) + '</td><td class="slot">' + esc(x.slot) + '</td><td>' + esc(x.item) + (x.type ? ' <span class="muted">' + esc(x.type) + '</span>' : '') + '</td><td class="bc">' + esc(x.barcode) + '</td><td>' + esc(x.product) + '</td><td class="muted wrapcell">' + esc(x.note) + '</td></tr>').join('');
+      $('wbWrap').style.display = 'block'; $('wbApply').disabled = false;
+      if (apply) { say('Workbook read: ' + r.created + ' slots added, ' + r.placed + ' lots placed.', true); load(); }
+    } catch (e) { $('wbSummary').textContent = ''; say(e.message, false); }
+  }
+  $('wbPreview').onclick = () => workbook(false);
+  $('wbApply').onclick = () => { if (confirm('Add the workbook\'s slots to the map and place the lots marked Place' + ($('wbNames').checked ? ' and By name' : '') + '?')) workbook(true); };
+
+  /* ---------- slot labels (Code 128, set B) ---------- */
+  const C128 = ["212222","222122","222221","121223","121322","131222","122213","122312","132212","221213","221312","231212","112232","122132","122231","113222","123122","123221","223211","221132","221231","213212","223112","312131","311222","321122","321221","312212","322112","322211","212123","212321","232121","111323","131123","131321","112313","132113","132311","211313","231113","231311","112133","112331","132131","113123","113321","133121","313121","211331","231131","213113","213311","213131","311123","311321","331121","312113","312311","332111","314111","221411","431111","111224","111422","121124","121421","141122","141221","112214","112412","122114","122411","142112","142211","241211","221114","413111","241112","134111","111242","121142","121241","114212","124112","124211","411212","421112","421211","212141","214121","412121","111143","111341","131141","114113","114311","411113","411311","113141","114131","311141","411131","211412","211214","211232","2331112"];
+  function code128(text) {
+    const vals = [104]; for (const ch of text) { const v = ch.charCodeAt(0) - 32; if (v < 0 || v > 94) throw new Error('That slot name cannot be made into a barcode: ' + text); vals.push(v); }
+    vals.push(vals.reduce((sum, v, i) => sum + (i ? v * i : v), 0) % 103, 106);
+    let x = 10, rects = '';
+    for (const v of vals) { const w = C128[v]; for (let i = 0; i < w.length; i++) { const n = +w[i]; if (i % 2 === 0) rects += '<rect x="' + x + '" y="0" width="' + n + '" height="10"/>'; x += n; } }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + (x + 10) + ' 10" preserveAspectRatio="none">' + rects + '</svg>';
+  }
+  const keyOf = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  $('lblBtn').onclick = () => {
+    const area = $('lblArea').value, list = [];
+    view.areas.forEach(a => { if (!area || a.name === area) a.slots.forEach(s => list.push({ code: s.code, area: a.name })); });
+    if (!list.length) return say('There are no slots to print.', false);
+    try { $('printArea').innerHTML = list.map(s => '<div class="label"><div class="code">' + esc(s.code) + '</div><div class="where">' + esc(s.area) + '</div>' + code128(keyOf(s.code)) + '</div>').join(''); window.print(); }
+    catch (e) { say(e.message, false); }
+  };
+  window.SlotLabels = { code128, keyOf };
+
+  load();
+})();
+</script>

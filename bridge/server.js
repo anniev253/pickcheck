@@ -59,6 +59,9 @@ function loadConfig() {
   out.countNeedsScan = c.countNeedsScan === true;   // the gun refuses a typed count until a label from the lot was scanned (switch on /admin; off until turned on)
   out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, inbox: 'info@oleumlabs.com', maxPerRun: 30 }, c.ccrs || {});
   if (!/^(off|preview|live)$/.test(out.ccrs.mode)) out.ccrs.mode = 'preview';
+  // Slot map (/slots): use = pick lists read their locations from the slot map instead of the Inventory Key workbook
+  // (off until switched on); autoClear = a slot empties by itself when its lot is gone from stock.
+  out.slotMap = Object.assign({ use: false, autoClear: true }, c.slotMap || {});
   return out;
 }
 function saveConfigPatch(patch) {
@@ -214,7 +217,8 @@ async function getOrder(orderNoRaw, fresh) {
   }));
 
   // Merge spreadsheet locations: by lot barcode when the sheet has it, else by product name (+ type), else the product line.
-  if (locations) for (const l of lines) {
+  if (cfg.slotMap.use) slots.applyTo(lines);
+  else if (locations) for (const l of lines) {
     const hit = locations.lookup(l);
     if (!hit) continue;
     l.location = hit.line || '';
@@ -1590,6 +1594,268 @@ const ccrsCheck = (() => {
   return { run, tick, status, markReceived, running: () => !!busy };
 })();
 
+const { productLine } = require('./locations.js');
+// ---------------------------------------------------------------- slot map: where every lot sits (one lot per slot)
+// Takes over from the Inventory Key workbook once config slotMap.use is on (the switch is on /slots). Until then it is
+// filled in and checked alongside the workbook, and pick lists keep reading the workbook.
+//   stock = every lot Cultivera has on hand right now: units for sale, plus units held by orders that are not released.
+//   slots = the shelves, in data/slots.json. One lot per slot. A lot is put in a slot from the gun (scan the lot, scan the
+//           slot) or on /slots. A slot empties when its lot is moved, cleared by hand, or gone from stock (count 0).
+const stock = (() => {
+  let snap = null, busy = null, lastError = '';
+  const post = (p, body) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  // Orders the gun has finished picking: their units have left the shelf even though Cultivera holds them until release.
+  function pickedOrders() {
+    const set = new Set(), now = Date.now();
+    for (const e of readEvents(localDay(now - 30 * 86400000), localDay(now))) if (e.event === 'order_complete' || e.event === 'order_verified') set.add(String(e.orderNo));
+    return set;
+  }
+  // A failed call fails the whole build: a partial list must never be taken for "that lot is gone".
+  async function build() {
+    const products = []; let total = Infinity;
+    for (let skip = 0; skip < total && skip < 6000; skip += 200) {
+      const r = await post('/v1/product/available-products', { ProductName: '', ProductLines: [], SubProductLines: [], Strains: [], ProductTagIds: [], MinPrice: null, MaxPrice: null, filterStatus: 0, ClientId: null,
+        MinThca: null, MaxThca: null, MinThc: null, MaxThc: null, MinCbd: null, MaxCbd: null, MinTotal: null, MaxTotal: null, IsNonCannabis: false,
+        Page: { take: 200, skip, page: skip / 200 + 1, pageSize: 200, sort: [{ field: 'ProductName', dir: 'asc' }] } });
+      const rows = (r && r.Data) || []; total = num(r && r.Count); products.push(...rows);
+      if (rows.length < 200) break;
+    }
+    const lots = new Map();
+    await pool(products, 6, async p => {
+      const rows = await post('/v1/product/available-batchs/' + p.Id);
+      for (const b of Array.isArray(rows) ? rows : []) {
+        const bc = String(b.Barcode || '').replace(/\D/g, ''); if (!bc) continue;
+        lots.set(bc, { barcode: bc, product: p.ProductName || '', line: p.SubProductLine || p.ProductLine || '', units: num(b.UnitsAvailable), onOrders: 0, toPick: 0 });
+      }
+    });
+    const res = await post('/v1/fulfillment/orders', { Page: { Skip: 0, Take: 500, Sort: [{ field: 'EstimateDeliveryDate', dir: 'desc' }], HasSortInfo: true },
+      ShowSubmitted: true, ShowPartiallySublotted: true, ShowSublotted: true, ShowManifested: true, ShowQuarantined: true, ShowInvoiced: true,
+      ShowBackorders: false, ShowOnlyNonCannabis: false, HideNonSamplesOnly: false, HideSamplesOnly: false, HideReleased: true, HideCancelled: true, PartnerName: '' });
+    const orders = ((res && res.Data) || []).filter(o => !o.IsCanceled && !o.IsCancelled && !o.Released);
+    const picked = pickedOrders();
+    await pool(orders, 6, async o => {
+      const pl = await rawPickList(o.OrderId);
+      for (const p of pl.PickProducts || []) for (const a of p.Allocations || []) {
+        const bc = String(a.Barcode || '').replace(/\D/g, ''), n = num(a.UnitsAllocated);
+        if (!bc || !(n > 0)) continue;
+        const l = lots.get(bc) || { barcode: bc, product: p.ProductName || '', line: productLine(p.ProductName || '', p.ProductStrain || '') || '', units: 0, onOrders: 0, toPick: 0 };
+        l.onOrders += n; if (!picked.has(String(o.OrderNo))) l.toPick += n;
+        lots.set(bc, l);
+      }
+    });
+    snap = { at: Date.now(), lots, products: products.length, orders: orders.length }; lastError = '';
+    return snap;
+  }
+  // The list, at most maxAge old. When Cultivera cannot be read, a list up to 6 hours old still serves lookups.
+  function get(maxAge) {
+    if (snap && Date.now() - snap.at < (maxAge == null ? 10 * 60000 : maxAge)) return Promise.resolve(snap);
+    if (!busy) busy = build().catch(e => { lastError = e.message; log('Stock list: ' + e.message); if (snap && Date.now() - snap.at < 6 * 3600000) return snap; throw e; }).finally(() => { busy = null; });
+    return busy;
+  }
+  // A scanned or typed lot: the whole barcode, or its last 4+ digits when only one lot in stock ends that way.
+  function find(s, code) {
+    const d = String(code || '').replace(/\D/g, '');
+    if (d.length < 4) return { none: true };
+    if (s.lots.has(d)) return { lot: s.lots.get(d) };
+    if (d.length >= 17) return { none: true };
+    const hits = [...s.lots.values()].filter(l => l.barcode.endsWith(d));
+    return hits.length === 1 ? { lot: hits[0] } : hits.length ? { many: hits } : { none: true };
+  }
+  const inStock = l => !!l && (l.units > 0 || l.toPick > 0);   // still on the shelf: for sale, or waiting to be picked for an order
+  return { get, find, inStock, error: () => lastError, peek: () => snap };
+})();
+
+const slots = (() => {
+  const FILE = path.join(DATA_DIR, 'slots.json'), LOG = path.join(DATA_DIR, 'slot-log.jsonl');
+  let data = null;
+  const keyOf = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const load = () => { if (!data) { try { data = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { data = { slots: [] }; } if (!Array.isArray(data.slots)) data.slots = []; } return data; };
+  const save = () => { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE + '.tmp', JSON.stringify(data, null, 1)); fs.renameSync(FILE + '.tmp', FILE); };
+  const bySlot = code => { const k = keyOf(code); return k ? load().slots.find(s => keyOf(s.code) === k) : null; };
+  const byLot = bc => load().slots.find(s => s.lot && s.lot.barcode === bc);
+  const who = v => clip(v, 60) || cfg.pickerName;
+  // Every change is kept in data/slot-log.jsonl (its own file: these are not order events).
+  function record(what, by, slot, lot, detail) {
+    try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.appendFileSync(LOG, JSON.stringify({ at: new Date().toISOString(), what, by, slot: slot ? slot.code : '', product: lot ? lot.product : '', lot: lot ? lot.barcode : '', detail: detail || '' }) + '\n'); } catch (e) {}
+    log('Slots: ' + what + ' ' + (slot ? slot.code : '') + (lot ? ' ' + lot.product + ' (…' + lot.barcode.slice(-6) + ')' : '') + (detail ? ' — ' + detail : '') + ' by ' + by);
+  }
+  function recent(n) {
+    try { return fs.readFileSync(LOG, 'utf8').trim().split('\n').slice(-n).reverse().map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { return []; }
+  }
+  const pubLot = l => ({ barcode: l.barcode, product: l.product, line: l.line || '', units: l.units || 0, onOrders: l.onOrders || 0, toPick: l.toPick || 0, unknown: !!l.unknown });
+  function pubSlot(slot, s) {
+    if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null };
+    const live = s ? s.lots.get(slot.lot.barcode) : null;
+    return { code: slot.code, area: slot.area || '', lot: { barcode: slot.lot.barcode, product: (live && live.product) || slot.lot.product, line: (live && live.line) || slot.lot.line || '', at: slot.lot.at, by: slot.lot.by, how: slot.lot.how || '',
+      units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen } };
+  }
+
+  // Put a lot in a slot. The lot leaves whatever slot it was in. A slot that holds another lot is not overwritten unless
+  // replace is set (the gun asks first). force: a lot Cultivera does not list yet (packaged, not yet for sale).
+  async function put(b) {
+    const by = who(b.by), slot = bySlot(b.slot);
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '". Slots are added on the Slots page.');
+    const s = await stock.get(), f = stock.find(s, b.lot), d = String(b.lot || '').replace(/\D/g, '');
+    let lot;
+    if (f.lot) lot = f.lot;
+    else if (f.many) throw httpError(409, 'Those digits match ' + f.many.length + ' lots in stock. Scan the label, or type more digits.');
+    else if (d.length === 17 && b.force === true) lot = { barcode: d, product: clip(b.product, 120) || 'Lot not listed in Cultivera yet', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true };
+    else if (d.length === 17) return { ok: false, notListed: true, lot: { barcode: d }, slot: pubSlot(slot, s) };
+    else throw httpError(404, 'No lot in stock ends in ' + (d || '(nothing)') + '. Scan the label, or type the whole barcode.');
+    if (slot.lot && slot.lot.barcode === lot.barcode) return { ok: true, same: true, slot: pubSlot(slot, s) };
+    if (slot.lot && b.replace !== true) return { ok: false, occupied: true, slot: pubSlot(slot, s), lot: pubLot(lot) };
+    const from = byLot(lot.barcode), old = slot.lot;
+    if (old) record('out', by, slot, old, 'replaced by ' + lot.product);
+    if (from) from.lot = null;
+    slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: clip(b.how, 20) || 'scan', seen: !lot.unknown };
+    save(); record(from ? 'move' : 'put', by, slot, slot.lot, from ? 'from ' + from.code : (lot.unknown ? 'not listed in Cultivera yet' : ''));
+    return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '' };
+  }
+  function clear(b) {
+    const slot = bySlot(b.slot);
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '".');
+    if (!slot.lot) return { ok: true, empty: true, slot: pubSlot(slot, stock.peek()) };
+    const old = slot.lot; slot.lot = null; save(); record('out', who(b.by), slot, old, clip(b.reason, 80) || 'taken out by hand');
+    return { ok: true, slot: pubSlot(slot, stock.peek()), was: old.product };
+  }
+  // "HC 01-36" -> HC 01 … HC 36; anything else is taken as slot names separated by commas or new lines.
+  function expand(text) {
+    const out = [];
+    for (const part of String(text || '').split(/[,\n;]+/).map(x => x.trim()).filter(Boolean)) {
+      const m = part.match(/^(.*?)(\d+)\s*-\s*(\d+)$/);
+      if (m && +m[3] >= +m[2] && +m[3] - +m[2] < 300) { for (let i = +m[2]; i <= +m[3]; i++) out.push(m[1] + String(i).padStart(m[2].length, '0')); }
+      else out.push(part);
+    }
+    return out.map(c => clip(c.replace(/\s+/g, ' '), 16)).filter(c => keyOf(c));
+  }
+  function add(b) {
+    const area = clip(String(b.area || '').trim(), 40), codes = expand(b.codes);
+    if (!area) throw httpError(400, 'Name the area these slots are in (for example Honey Crystal).');
+    if (!codes.length) throw httpError(400, 'Type the slot names, for example HC 01-36.');
+    if (codes.length + load().slots.length > 3000) throw httpError(400, 'That is more slots than the map holds.');
+    let added = 0; const skipped = [];
+    for (const c of codes) { if (bySlot(c)) skipped.push(c); else { data.slots.push({ code: c, area, lot: null }); added++; } }
+    if (added) { save(); record('slots added', who(b.by), null, null, added + ' in ' + area); }
+    return { ok: true, added, skipped };
+  }
+  function remove(b) {
+    const slot = bySlot(b.slot);
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '".');
+    if (slot.lot) throw httpError(409, slot.code + ' holds ' + slot.lot.product + '. Empty it first.');
+    data.slots = data.slots.filter(s => s !== slot); save(); record('slot removed', who(b.by), slot, null, '');
+    return { ok: true };
+  }
+
+  // The whole map for /slots: every slot by area with live counts, the lots in stock that have no slot, and recent changes.
+  async function view(o) {
+    let s = null, err = '';
+    try { s = await stock.get(o && o.refresh ? 0 : undefined); } catch (e) { err = e.message; }
+    const areas = [], placed = new Set(); let filled = 0, gone = 0;
+    for (const slot of load().slots) {
+      let a = areas.find(x => x.name === (slot.area || '')); if (!a) areas.push(a = { name: slot.area || '', slots: [] });
+      const p = pubSlot(slot, s); a.slots.push(p);
+      if (p.lot) { filled++; placed.add(p.lot.barcode); if (p.lot.inStock === false && p.lot.seen) gone++; }
+    }
+    for (const a of areas) a.slots.sort((x, y) => x.code.localeCompare(y.code, 'en', { numeric: true }));
+    const unplaced = s ? [...s.lots.values()].filter(l => stock.inStock(l) && !placed.has(l.barcode)).map(pubLot).sort((x, y) => x.line.localeCompare(y.line) || x.product.localeCompare(y.product)) : [];
+    return { use: !!cfg.slotMap.use, autoClear: cfg.slotMap.autoClear !== false, stock: s ? { at: new Date(s.at).toISOString(), lots: [...s.lots.values()].filter(stock.inStock).length, products: s.products, orders: s.orders } : null, stockError: err,
+      counts: { slots: data.slots.length, filled, empty: data.slots.length - filled, unplaced: unplaced.length, gone }, areas, unplaced, log: recent(60), workbook: !!(locations && locations.tables) };
+  }
+
+  // What the gun just scanned: a slot label, or a lot label.
+  async function scan(code) {
+    const raw = String(code || '').trim(), d = raw.replace(/\D/g, '');
+    const s = await stock.get();
+    const slot = /[a-z]/i.test(raw) ? bySlot(raw) : null;
+    if (slot) return { kind: 'slot', slot: pubSlot(slot, s) };
+    if (d.length >= 4) {
+      const f = stock.find(s, d);
+      if (f.lot) { const at = byLot(f.lot.barcode); return { kind: 'lot', lot: pubLot(f.lot), slot: at ? at.code : '' }; }
+      if (f.many) return { kind: 'many', count: f.many.length, code: d };
+      if (d.length === 17) { const at = byLot(d); return { kind: 'lot', lot: { barcode: d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' }; }
+    }
+    return { kind: 'unknown', code: clip(raw, 40) };
+  }
+  const list = () => ({ areas: [...new Set(load().slots.map(s => s.area || ''))], slots: data.slots.map(s => ({ code: s.code, area: s.area || '', full: !!s.lot })) });
+
+  // Count 0: a slot whose lot is gone from stock (none for sale, none waiting to be picked) is emptied. The lot has to be
+  // missing from two stock lists in a row, at least 20 minutes apart. A lot Cultivera has never listed (put away before it
+  // was for sale) is left alone until it has been seen once.
+  async function sweep() {
+    if (cfg.slotMap.autoClear === false || !load().slots.some(s => s.lot)) return;
+    let s; try { s = await stock.get(9 * 60000); } catch (e) { return; }
+    if (Date.now() - s.at > 15 * 60000) return;                         // an old list (Cultivera unreachable) proves nothing
+    let changed = false;
+    for (const slot of data.slots) {
+      const l = slot.lot; if (!l) continue;
+      const live = s.lots.get(l.barcode);
+      if (live && !l.seen) { l.seen = true; l.product = live.product; l.line = live.line; changed = true; }
+      if (stock.inStock(live) || !l.seen) { if (l.goneAt) { delete l.goneAt; changed = true; } continue; }
+      if (!l.goneAt) { l.goneAt = s.at; changed = true; continue; }
+      if (s.at - l.goneAt < 20 * 60000) continue;
+      slot.lot = null; changed = true; record('out', 'bridge', slot, l, 'count is 0 in Cultivera (none for sale, none waiting to be picked)');
+    }
+    if (changed) save();
+  }
+
+  // Pick lists (when slotMap.use is on): each lot shows the slot it sits in; a lot with no slot shows its product line.
+  function applyTo(lines) {
+    const map = new Map(load().slots.filter(s => s.lot).map(s => [s.lot.barcode, s.code]));
+    for (const l of lines) {
+      const codes = [];
+      for (const a of l.allocs) { const hit = a.barcodes.map(b => map.get(String(b).replace(/\D/g, ''))).find(Boolean); a.location = hit || ''; if (hit) codes.push(hit); }
+      l.location = codes.length ? [...new Set(codes)].join(' · ') : (productLine(l.name, l.strain) || '');
+      l.locationSource = codes.length ? 'slotmap' : 'productLine';
+    }
+  }
+
+  // Read the Inventory Key workbook into the map: every row's slot is created, and a row whose barcode (or, if asked, whose
+  // item name) points at exactly one lot in stock is placed. Nothing already placed by scanning is moved or overwritten.
+  const TYPE_LINE = { 'honey crystal': 'Honey Crystal', 'live resin': 'Live Resin', 'vaporizer': 'Neon Vaporizer', 'cartridge': 'Neon Cartridge', 'cured stick': 'Cured Resin Stick Vape', 'cured resin stick vape': 'Cured Resin Stick Vape',
+    'lr vaporizer': 'Live Resin Stick Vape', 'lr stick vape': 'Live Resin Stick Vape', 'lr cartridge': 'Live Resin Cartridge', 'liquid diamond': 'Liquid Diamond Vaporizer', 'cured diamond': 'Cured Diamond Vaporizer',
+    'sugar cone 2 pack': 'Sugar Cone 2 Pack', 'sugar cone 5 pack': 'Sugar Cone 5 Pack' };
+  const plain = v => String(v || '').toLowerCase().replace(/\*[^*]*\*/g, ' ').replace(/\bdoh\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+  async function importWorkbook(o) {
+    if (!locations || !locations.tables) throw httpError(400, 'No Inventory Key workbook is set up on this bridge.');
+    const tables = await locations.tables(), s = await stock.get(), lc = cfg.locations || {};
+    const col = (h, name, dflt) => h.indexOf(plain(name || dflt));
+    const lots = [...s.lots.values()].filter(stock.inStock).map(l => ({ l, n: ' ' + plain(l.product) + ' ' }));
+    const rows = [], taken = new Map(), by = who(o.by);
+    for (const t of tables) {
+      const body = t.rows.filter(r => r.some(Boolean)), h = (body[0] || []).map(plain);
+      const cs = col(h, lc.locationColumn, 'Slot'), cn = col(h, lc.nameColumn, 'Item Name'), ct = col(h, lc.typeColumn, 'Product Type'), cb = col(h, lc.barcodeColumn, 'Barcode');
+      if (cs < 0) continue;
+      for (const r of body.slice(1)) {
+        const code = clip(String(r[cs] || '').replace(/\s+/g, ' ').trim(), 16); if (!keyOf(code)) continue;
+        const item = cn >= 0 ? r[cn] || '' : '', type = ct >= 0 ? r[ct] || '' : '', d = cb >= 0 ? String(r[cb] || '').replace(/\D/g, '') : '';
+        const row = { area: t.sheet, slot: code, item, type, barcode: d, action: '', note: '', lot: null };
+        const want = TYPE_LINE[plain(type)];
+        if (!item && !d) row.action = 'empty';
+        else if (d) { const f = stock.find(s, d); if (f.lot && stock.inStock(f.lot)) { row.action = 'place'; row.lot = f.lot; } else if (f.many) { row.action = 'check'; row.note = 'The digits match ' + f.many.length + ' lots; enter more of the barcode.'; } else { row.action = 'check'; row.note = 'No lot in stock ends in ' + d + '.'; } }
+        else { const hits = lots.filter(x => (!want || x.l.line === want) && x.n.includes(' ' + plain(item) + ' ')); if (hits.length === 1) { row.action = 'name'; row.lot = hits[0].l; row.note = 'No barcode on the row; one lot in stock has this name.'; } else { row.action = 'check'; row.note = hits.length ? 'No barcode on the row and ' + hits.length + ' lots in stock have this name.' : 'No barcode on the row and no lot in stock has this name.'; } }
+        if (row.lot) { const first = taken.get(row.lot.barcode); if (first) { row.action = 'check'; row.note = 'The same lot is already on row ' + first + '. One lot per slot.'; row.lot = null; } else taken.set(row.lot.barcode, code); }
+        rows.push(row);
+      }
+    }
+    const apply = o.apply === true, withNames = o.byName === true; let created = 0, placed = 0;
+    for (const row of rows) {
+      let slot = bySlot(row.slot);
+      if (!slot && apply) { load().slots.push(slot = { code: row.slot, area: row.area, lot: null }); created++; }
+      if (!row.lot) continue;
+      const at = byLot(row.lot.barcode);
+      if (at) { row.action = 'kept'; row.note = keyOf(at.code) === keyOf(row.slot) ? 'Already there.' : 'The map already has this lot in ' + at.code + '; left as it is.'; continue; }
+      if (slot && slot.lot) { row.action = 'kept'; row.note = 'The map already has ' + slot.lot.product + ' in this slot; left as it is.'; continue; }
+      if (row.action === 'name' && !withNames) continue;
+      if (apply) { slot.lot = { barcode: row.lot.barcode, product: row.lot.product, line: row.lot.line || '', at: new Date().toISOString(), by, how: row.action === 'name' ? 'workbook (name)' : 'workbook', seen: true }; placed++; row.done = true; }
+    }
+    if (apply && (created || placed)) { save(); record('workbook read', by, null, null, created + ' slots added, ' + placed + ' lots placed'); }
+    const count = a => rows.filter(r => r.action === a).length;
+    return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
+      rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
+  }
+  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook };
+})();
+
 // ---------------------------------------------------------------- self-update from GitHub
 // The code lives in a GitHub repo (config "updates.repo", e.g. "oleumlabs/pickcheck"). "Update now" downloads the latest
 // commit, checks the new server files load, backs up the current files, swaps them in and restarts. config.json, data/
@@ -1710,6 +1976,7 @@ const server = http.createServer(async (req, res) => {
     if (isGet && (p === '/' || p === '/pickcheck.html' || p === '/index.html')) return page(res, APP_HTML);
     if (isGet && p === '/reports') return page(res, REPORTS_HTML);
     if (isGet && p === '/admin') return page(res, path.join(STATIC_DIR, 'admin.html'));   // lives in static/ so the updater ships it
+    if (isGet && p === '/slots') return page(res, path.join(ROOT, 'slots.html'));          // the slot map: where every lot sits
     if (isGet && p === '/rebrand') return page(res, path.join(ROOT, 'rebrand.html'));    // sales team's rebrand photo checklist (built by the Rebrand Audit tools)
     if (isGet && /^\/picklist\/\d+$/.test(p)) return page(res, path.join(ROOT, 'picklist.html'));
     if (isGet && p.startsWith('/static/')) {
@@ -1729,7 +1996,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         ok: true, bridge: 'pickcheck', loggedIn: !!token && tokenExp > Date.now(),
         sessionUntil: token ? new Date(tokenExp).toISOString() : null, user: cfg.cultiveraUsername, lastError, keyRequired: !!cfg.accessKey, pickerName: cfg.pickerName, countNeedsScan: !!cfg.countNeedsScan,
-        locations: locations ? locations.status() : null, version: currentVersion(), startedAt: STARTED_AT, erp: erp.status(),
+        locations: locations ? locations.status() : null, slotMap: !!cfg.slotMap.use, version: currentVersion(), startedAt: STARTED_AT, erp: erp.status(),
       });
     }
     if (p.startsWith('/api/')) {
@@ -1937,6 +2204,16 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/order-log') return send(res, 200, orderLog(url.searchParams.get('q')));
       // Count without a scanned label: the gun asks, the office decides from the emailed link, the gun reads the answer.
+      // Slot map: /slots (office) and the gun's Put away screen.
+      if (p === '/api/slots' && isGet) return send(res, 200, await slots.view({ refresh: url.searchParams.get('refresh') === '1' }));
+      if (p === '/api/slots/list' && isGet) return send(res, 200, slots.list());
+      if (p === '/api/slots/scan' && isGet) return send(res, 200, await slots.scan(url.searchParams.get('code')));
+      if (req.method === 'POST' && p === '/api/slots/put') { const b = await readBody(req); if (b.gun === true) lastEventAt = Date.now(); return send(res, 200, await slots.put(b)); }
+      if (req.method === 'POST' && p === '/api/slots/clear') return send(res, 200, slots.clear(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/slots/add') return send(res, 200, slots.add(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/slots/remove') return send(res, 200, slots.remove(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/slots/import') return send(res, 200, await slots.importWorkbook(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/settings/slot-map') { const b = await readBody(req); const on = b.use === true; saveConfigPatch({ slotMap: { use: on } }); cfg.slotMap.use = on; cache.clear(); log('Pick-list locations now come from ' + (on ? 'the slot map' : 'the workbook')); return send(res, 200, { use: on }); }
       if (req.method === 'POST' && p === '/api/settings/count-scan') { const b = await readBody(req); const on = b.on === true; saveConfigPatch({ countNeedsScan: on }); cfg.countNeedsScan = on; log('Count needs a scanned label: ' + (on ? 'ON' : 'off')); return send(res, 200, { countNeedsScan: on }); }
       if (req.method === 'POST' && p === '/api/override/request') return send(res, 200, await overrides.request(await readBody(req)));
       if (req.method === 'POST' && p === '/api/override/decide') { const b = await readBody(req); return send(res, 200, overrides.decide(b.id, b.k, b.allow === true)); }
@@ -2020,6 +2297,8 @@ server.listen(cfg.port, '::', async () => {
   // Morning CCRS manifest check: Mon-Thu at ccrs.hour:minute (default 6:00 am). "preview" mode re-submits nothing.
   log('CCRS check: ' + (cfg.ccrs.mode === 'off' ? 'off' : cfg.ccrs.mode + ' mode, Mon-Thu at ' + cfg.ccrs.hour + ':' + pad(cfg.ccrs.minute)));
   setTimeout(() => { ccrsCheck.tick(); setInterval(ccrsCheck.tick, 30000); }, 90000);
+  // Slot map: every 10 minutes, empty the slots whose lot is gone from stock (count 0).
+  setInterval(() => slots.sweep().catch(e => log('Slots: ' + e.message)), 10 * 60000);
   // Unattended updates. "idle": check GitHub every 10 minutes and install a pending update once the gun has been idle
   // for updates.idleMinutes. "hour": only during updates.autoHour. "manual": never (reports page only).
   if (cfg.updates.repo) {

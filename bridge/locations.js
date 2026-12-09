@@ -259,7 +259,7 @@ function create(cfg, log) {
     const pname = ' ' + norm(line.name) + ' ', strain = norm(line.strain), ltype = norm(line.type);
     // A 2 pack and a 5 pack are different products on different shelves: when the sheet row and the product both state a
     // pack count, the counts must agree. A row with no count ("SUGAR CONE") fits either.
-    const packOf = t => { const m = String(t || '').match(/(d+)s*(?:pack|pk)/i); return m ? +m[1] : 0; };
+    const packOf = t => { const m = String(t || '').match(/\b(\d+)\s*(?:pack|pk)\b/i); return m ? +m[1] : 0; };
     const linePack = packOf(line.name);
     const packFits = t => { const p = packOf(t); return !p || !linePack || p === linePack; };
     // Does a sheet row belong to this product? Same item name (exact strain, phrase in the product name, or a truncated
@@ -321,7 +321,22 @@ function create(cfg, log) {
 
   function status() { return { source: cfg.file || cfg.url, rows: index ? index.count : 0, sheets: index ? index.sheetsUsed : null, loadedAt: loadedAt ? new Date(loadedAt).toISOString() : null, lastError }; }
 
-  return { ensure, lookup, status };
+  // Every tab of the workbook as raw rows (for reading the workbook into the slot map), mapped or not.
+  async function tables() {
+    let buf;
+    if (cfg.file) buf = fs.readFileSync(resolveFile());
+    else {
+      let dl = cfg.url;
+      if (/sharepoint\.com|1drv\.ms|onedrive\.live\.com/i.test(dl) && !/[?&]download=1/.test(dl)) dl += (dl.includes('?') ? '&' : '?') + 'download=1';
+      const res = await fetchFollowingCookies(dl);
+      if (!res.ok) throw new Error('the workbook could not be downloaded (HTTP ' + res.status + ')');
+      buf = Buffer.from(await res.arrayBuffer());
+    }
+    const isZip = buf.length > 4 && buf.readUInt32LE(0) === 0x04034b50;
+    return isZip ? readXlsx(buf) : readCsv(buf.toString('utf8').replace(/^\uFEFF/, ''));
+  }
+
+  return { ensure, lookup, status, tables };
 }
 
 module.exports = { create, readXlsx, readCsv, readZip, norm, productLine, fetchFollowingCookies };

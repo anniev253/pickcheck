@@ -94,6 +94,7 @@
   .loginfoot{color:#94a3b8;font-size:13px;margin-top:26px}
 
   /* ---------- home ---------- */
+  .slotbox{font-size:17px;line-height:1.3;min-height:44px} .slotbox b{font-family:var(--head);font-size:20px;color:var(--navy)} .slotbox .slotmeta{font-size:13px;color:var(--text-2);margin-top:3px} .slotbox .slothint{color:var(--muted)}
   .orderentry{display:flex;gap:8px}
   .orderentry input{flex:1 1 0;width:100%;font-size:22px;padding:10px 12px;letter-spacing:.04em;font-weight:700;color:var(--navy)}
   .orderentry button{width:auto;padding:0 18px;flex-shrink:0}
@@ -254,6 +255,7 @@
       <div class="errbox" id="homeErr" style="margin-top:12px"></div>
     </div>
     <button class="btn" onclick="App.openLeaving()">🚚 Orders leaving today</button>
+    <button class="btn" onclick="App.openSlots()">📦 Slots: put away or move stock</button>
     <div id="chooserWrap" class="card" style="display:none">
       <span class="label">That lot is on more than one open order — pick one</span>
       <div class="chooser" id="chooserList"></div>
@@ -352,6 +354,26 @@
   </div>
   <div class="errbox" id="leaveErr" style="margin-bottom:12px"></div>
   <div id="leaveList"></div>
+</section>
+
+<!-- ============ SLOTS ============ -->
+<section class="screen" id="scr-slots">
+  <div class="pagetitle"><h2>Slots</h2><div class="sub" id="slotSub">Scan a lot label, then the slot label.</div></div>
+  <div class="toolbar" style="margin:0 0 12px">
+    <button class="btn small" onclick="App.goHome()">← Home</button>
+    <button class="btn small" onclick="App.openSlots()">Start over</button>
+  </div>
+  <div class="result" id="slotResult"></div>
+  <div class="card" style="margin-bottom:12px"><span class="label">Lot</span><div id="slotLot" class="slotbox"></div></div>
+  <div class="card" style="margin-bottom:12px"><span class="label">Slot</span><div id="slotSlot" class="slotbox"></div></div>
+  <div class="card" id="slotAsk" style="display:none;margin-bottom:12px;border-color:var(--warn)"></div>
+  <div class="card">
+    <span class="label">No label to scan? Type the slot (HC 01), or the last digits of the lot</span>
+    <form class="orderentry" onsubmit="event.preventDefault();App.slotTyped()">
+      <input id="slotEntry" autocomplete="off" autocapitalize="characters" placeholder="HC 01">
+      <button class="btn primary" type="submit">Enter</button>
+    </form>
+  </div>
 </section>
 
 <!-- ============ SUMMARY ============ -->
@@ -768,6 +790,7 @@ const App = (() => {
   }
 
   function handleScan(text, typed) {
+    if ($('scr-slots').classList.contains('active')) { slotScan(text); return; }
     if ($('scr-leave').classList.contains('active')) { leaveScan(text); return; }
     if ($('scr-home').classList.contains('active')) {
       homeScanBlocked();   // orders are opened by typing the number: a scan here opens nothing
@@ -793,6 +816,76 @@ const App = (() => {
     if (orderComplete() && !order.doneNotified) checkOrderDone(); else { beep(true); setTimeout(() => revealLine(hit.li), 0); }
     if (lineDone(hit.l) && !orderComplete()) { const next = order.lines.findIndex(l => !lineDone(l) && !l.short); if (next >= 0) $('lastScan').textContent = '✓ ' + hit.l.name + ' done — next: ' + order.lines[next].name; }
   }
+
+  /* ---------- slots: put a lot in a slot, or move it ---------- */
+  // Scan a lot label and a slot label, in either order: the lot goes in that slot and leaves the one it was in. One lot per
+  // slot, so a slot that holds another lot asks before it is replaced. Scans are taken one at a time, in the order made.
+  let slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }, slotQueue = [], slotBusy = false;
+  const slotPending = () => !!(slotJob.lot || slotJob.slot || slotBusy);
+  function openSlots() {
+    slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; slotQueue = [];
+    show('scr-slots'); document.activeElement && document.activeElement.blur();
+    $('slotResult').className = 'result'; renderSlots();
+  }
+  function slotSay(good, title, sub) { const r = $('slotResult'); r.className = 'result ' + (good ? 'ok' : 'err'); r.innerHTML = esc(title) + (sub ? '<span class="sub">' + esc(sub) + '</span>' : ''); beep(good); }
+  function renderSlots() {
+    const l = slotJob.lot, sl = slotJob.slot;
+    $('slotLot').innerHTML = !l ? '<span class="slothint">Scan a lot label</span>'
+      : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? '' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
+    $('slotSlot').innerHTML = !sl ? '<span class="slothint">Scan the slot label, or type it below</span>'
+      : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' : 'empty') + '</div>' +
+        (sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
+    $('slotAsk').style.display = 'none';
+    $('slotSub').textContent = l && !sl ? 'Now scan the slot it goes in.' : sl && !l ? (sl.lot ? 'Scan a lot to put in ' + sl.code + ', or take out what is there.' : 'Now scan the lot that goes in ' + sl.code + '.') : 'Scan a lot label, then the slot label.';
+  }
+  function slotAsk(text, yes, action) {
+    const a = $('slotAsk'); a.style.display = 'block';
+    a.innerHTML = '<div style="font-weight:700;margin-bottom:12px">' + esc(text) + '</div><div style="display:flex;gap:8px"><button class="btn primary" onclick="App.slotAnswer(\'' + action + '\')">' + esc(yes) + '</button><button class="btn" onclick="App.slotAnswer(\'no\')">Cancel</button></div>';
+    a.scrollIntoView({ block: 'center' }); beep(false);
+  }
+  function slotScan(text) { slotQueue.push(String(text)); if (!slotBusy) slotDrain(); }
+  async function slotDrain() {
+    slotBusy = true;
+    try {
+      while (slotQueue.length) {
+        const text = slotQueue.shift();
+        if ($('slotAsk').style.display === 'block') { slotQueue = []; beep(false); break; }   // a question is on screen: answer it first
+        let r;
+        try { r = await bridge('/api/slots/scan?code=' + encodeURIComponent(text)); }
+        catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Could not check that', e.message); slotQueue = []; break; }
+        if (r.kind === 'slot') slotJob.slot = r.slot;
+        else if (r.kind === 'lot') { slotJob.lot = r.lot; slotJob.lotSlot = r.slot; }
+        else { slotSay(false, r.kind === 'many' ? 'Type more digits' : 'Not a slot or a lot', r.kind === 'many' ? r.code + ' matches ' + r.count + ' lots in stock' : r.code); continue; }
+        slotJob.extra = {}; renderSlots();
+        if (slotJob.lot && slotJob.slot) await slotPut();
+        else { $('slotResult').className = 'result'; beep(true); }
+      }
+    } finally { slotBusy = false; }
+  }
+  async function slotPut() {
+    const l = slotJob.lot, sl = slotJob.slot;
+    let r;
+    try { r = await bridge('/api/slots/put', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ slot: sl.code, lot: l.barcode, by: state.picker, gun: true }, slotJob.extra)) }); }
+    catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Not saved', e.message); return; }
+    if (r.occupied) return slotAsk(sl.code + ' holds ' + r.slot.lot.product + '. Take that out and put ' + (l.product || 'this lot') + ' there instead?', 'Replace it', 'replace');
+    if (r.notListed) return slotAsk('Cultivera does not list this lot yet (nothing for sale, not on an order). Put it in ' + sl.code + ' anyway?', 'Put it there', 'force');
+    const name = r.slot.lot.product;
+    slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots();
+    slotSay(true, name + ' → ' + r.slot.code, r.same ? 'It was already there.' : r.movedFrom ? 'Moved from ' + r.movedFrom + '.' : r.replaced ? r.replaced + ' was taken out: give it a new slot.' : 'Saved. Scan the next lot.');
+  }
+  function slotAskEmpty() { const sl = slotJob.slot; if (sl && sl.lot) slotAsk('Take ' + sl.lot.product + ' out of ' + sl.code + '? It will have no slot until it is put somewhere.', 'Take it out', 'empty'); }
+  async function slotAnswer(what) {
+    $('slotAsk').style.display = 'none';
+    if (what === 'no') { openSlots(); return; }
+    if (what === 'empty') {
+      const sl = slotJob.slot; if (!sl) return;
+      try { await bridge('/api/slots/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ slot: sl.code, by: state.picker }) }); slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots(); slotSay(true, sl.code + ' is empty', 'The lot has no slot now.'); }
+      catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Not saved', e.message); }
+      return;
+    }
+    slotJob.extra[what] = true; await slotPut();
+  }
+  function slotTyped() { const el = $('slotEntry'), v = el.value.trim(); el.value = ''; el.blur(); if (v) slotScan(v); }
 
   /* ---------- orders leaving the facility ---------- */
   // "Picked up" = the order has left the building: mark it Picked up on the Hub calendar and release it in Cultivera.
@@ -1024,7 +1117,7 @@ const App = (() => {
   }
   setTimeout(checkBridge, 4000); setInterval(checkBridge, 60000);
   setInterval(() => {
-    if (!reloadWanted || $('sheetWrap').classList.contains('open') || state.queue.length || Date.now() - lastKeyAt < 15000) return;
+    if (!reloadWanted || $('sheetWrap').classList.contains('open') || state.queue.length || Date.now() - lastKeyAt < 15000 || slotPending()) return;
     const el = document.activeElement, v = document.querySelector('video');
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.id !== 'wedgeIn') return;
     if (v && !v.paused && v.srcObject) return;
@@ -1460,7 +1553,7 @@ const App = (() => {
   }
   boot();
 
-  return { openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
+  return { openSlots, slotTyped, slotAnswer, slotAskEmpty, openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
            currentOrderNo: () => order ? order.orderNo : '',
            openCamera: Cam.open, closeCamera: Cam.close, toggleTorch: Cam.toggleTorch, capturePhoto: Cam.capture, photoOpen: Cam.openFound, photoRetake: Cam.retake };
 })();
