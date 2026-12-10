@@ -94,7 +94,7 @@
       <input type="text" id="addCodes" placeholder="Slot names, e.g. HC 01-36 or SC 1A, SC 1B" style="flex:1;min-width:240px">
       <button class="btn" id="addBtn">Add</button>
     </div>
-    <div class="muted" style="margin-top:6px">A range like <b>HC 01-36</b> adds HC 01 to HC 36. An empty slot can be removed from its row.</div>
+    <div class="muted" style="margin-top:6px">A range like <b>HC 01-36</b> adds HC 01 to HC 36.</div>
   </div>
 
   <h2>Slot labels</h2>
@@ -186,7 +186,7 @@
         '<div class="tablewrap"><table><tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">For sale</th><th class="n">To pick</th><th>Put there</th><th></th></tr>' +
         (rows.length ? rows.map(s => {
           if (!s.lot) return '<tr><td class="slot">' + esc(s.code) + '</td><td class="muted" colspan="5">empty <input type="text" class="mini" placeholder="lot barcode or last digits" style="width:190px;margin-left:10px" data-slot="' + esc(s.code) + '"> <button class="btn small" data-fill="' + esc(s.code) + '">Put</button></td>' +
-            '<td><button class="btn small secondary" data-remove="' + esc(s.code) + '">Remove slot</button></td></tr>';
+            '<td></td></tr>';
           const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">not listed in Cultivera yet</span>') : '';
           return '<tr><td class="slot">' + esc(s.code) + '</td><td>' + esc(l.product) + flag + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td><td class="muted">' + esc(when(l.at)) + ' · ' + esc(l.by || '') + '</td>' +
             '<td><button class="btn small secondary" data-clear="' + esc(s.code) + '">Empty</button></td></tr>';

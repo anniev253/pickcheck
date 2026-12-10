@@ -156,7 +156,7 @@ on pick lists, so it can be filled in and checked first.
   cannot be read. There is no "move to overstock below N units" rule.
 - **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away: the gun asks first, and the lot is
   left alone until Cultivera lists it.
-- **Slots** are added on `/inventory` (`HC 01-36` adds a range) and an empty slot can be removed there. **Slot labels**
+- **Slots** are added on `/inventory` (`HC 01-36` adds a range). The page has no button to remove a slot. **Slot labels**
   print from the same page: one Code 128 barcode per slot.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places
   each row whose barcode points at exactly one lot in stock. Rows with no barcode are placed only if asked, and only when
