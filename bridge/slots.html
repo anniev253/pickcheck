@@ -77,9 +77,11 @@
   <div class="totals" id="totals"></div>
   <div class="muted" id="stockLine" style="margin-top:8px"></div>
 
+  <div id="unBox" style="display:none">
   <h2>Lots in stock with no slot <span class="pill" id="unCount"></span></h2>
   <div class="row" style="margin-bottom:8px"><input type="text" id="unFilter" placeholder="Filter by product, line or barcode" style="flex:1;max-width:360px"></div>
   <div class="tablewrap"><table id="unTable"></table></div>
+  </div>
 
   <h2>Slots by area</h2>
   <div class="row" style="margin-bottom:4px"><input type="text" id="slFilter" placeholder="Filter by slot, product or barcode" style="flex:1;max-width:360px"><label class="muted"><input type="checkbox" id="slEmptyOnly"> empty slots only</label></div>
@@ -107,6 +109,8 @@
     <div class="tablewrap" id="wbWrap" style="margin-top:10px;display:none;max-height:420px;overflow:auto"><table id="wbTable"></table></div>
   </div>
 
+  <div class="muted" style="margin-top:28px"><a href="#" id="stockToggle"></a></div>
+
   <h2>Recent changes</h2>
   <div class="tablewrap"><table id="logTable"></table></div>
 </div>
@@ -120,6 +124,9 @@
   const when = iso => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
   const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read' };
   let view = null, me = 'Office';
+  // The lots Cultivera has on hand with no slot: off the page unless asked for (the choice is kept on this computer).
+  let showStock = false; try { showStock = localStorage.getItem('inventoryShowStock') === '1'; } catch (e) {}
+  $('stockToggle').onclick = e => { e.preventDefault(); showStock = !showStock; try { localStorage.setItem('inventoryShowStock', showStock ? '1' : '0'); } catch (e2) {} if (view) render(); };
 
   function say(text, good) { const m = $('msg'); m.textContent = text; m.className = good ? 'ok' : 'err'; clearTimeout(say.t); say.t = setTimeout(() => { m.className = ''; }, good ? 5000 : 12000); }
   async function call(path, body) {
@@ -141,11 +148,13 @@
     $('modeTitle').textContent = v.use ? 'Pick lists read their locations from this page.' : 'Pick lists still read their locations from the Inventory Key workbook.';
     $('modeText').textContent = v.use ? 'A lot with no slot shows only its product line on the gun.' : 'Fill in and check the map first. Switching over is one button, and it can be switched back.';
     $('modeBtn').textContent = v.use ? 'Go back to the workbook' : 'Switch pick lists to this page';
-    $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty], ['Lots with no slot', c.unplaced, c.unplaced > 0], ['In a slot, gone from stock', c.gone, c.gone > 0]]
+    $('unBox').style.display = showStock ? 'block' : 'none';
+    $('stockToggle').textContent = showStock ? 'Hide the lots Cultivera has on hand' : 'Show the lots Cultivera has on hand with no slot';
+    $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty]].concat(showStock ? [['Lots with no slot', c.unplaced, c.unplaced > 0]] : [], [['In a slot, gone from stock', c.gone, c.gone > 0]])
       .map(([k, n, bad]) => '<div class="tot' + (bad ? ' bad' : '') + '"><div class="k">' + k + '</div><div class="v">' + n + '</div></div>').join('');
-    $('stockLine').innerHTML = v.stock ? 'Stock read from Cultivera ' + esc(when(v.stock.at)) + ': ' + v.stock.lots + ' lots on hand (for sale, or waiting to be picked for one of ' + v.stock.orders + ' open orders). <a href="#" id="again">Read again</a>'
+    $('stockLine').innerHTML = v.stock && !showStock ? '' : v.stock ? 'Stock read from Cultivera ' + esc(when(v.stock.at)) + ': ' + v.stock.lots + ' lots on hand (for sale, or waiting to be picked for one of ' + v.stock.orders + ' open orders). <a href="#" id="again">Read again</a>'
       : '<span style="color:var(--err);font-weight:700">Cultivera could not be read: ' + esc(v.stockError) + '</span> <a href="#" id="again">Try again</a>';
-    $('again').onclick = e => { e.preventDefault(); $('stockLine').textContent = 'Reading Cultivera…'; load(true); };
+    if ($('again')) $('again').onclick = e => { e.preventDefault(); $('stockLine').textContent = 'Reading Cultivera…'; load(true); };
     $('unCount').textContent = c.unplaced;
     const empties = []; v.areas.forEach(a => a.slots.forEach(s => { if (!s.lot) empties.push(s.code); }));
     $('areaList').innerHTML = v.areas.map(a => '<option value="' + esc(a.name) + '">').join('');
