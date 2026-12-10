@@ -157,7 +157,7 @@ on pick lists, so it can be filled in and checked first.
 - **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away: the gun asks first, and the lot is
   left alone until Cultivera lists it.
 - **Slots** are added on `/inventory` (`HC 01-36` adds a range). The page has no button to remove a slot. **Slot labels**
-  print from the same page: one Code 128 barcode per slot.
+  print from the same page, one 2.25 x 3 inch page per label (the slot and a QR code of it): all of an area, or one label.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places
   each row whose barcode points at exactly one lot in stock. Rows with no barcode are placed only if asked, and only when
   exactly one lot in stock has that name. It never moves or overwrites a lot already on the map.

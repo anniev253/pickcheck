@@ -55,14 +55,22 @@
   #msg{position:sticky;top:0;z-index:5;margin-top:12px;padding:10px 14px;border-radius:10px;font-weight:700;display:none}
   #msg.ok{display:block;background:var(--go-bg);color:var(--go)} #msg.err{display:block;background:var(--err-bg);color:var(--err)}
   #printArea{display:none}
+  .lblgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;margin-top:14px}
+  .lblcard{background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 6px 8px;text-align:center;cursor:pointer;color:#000;font-family:var(--sans)}
+  .lblcard:hover{border-color:var(--navy);box-shadow:0 1px 4px rgba(15,23,42,.12)}
+  .lblcard b{display:block;font-family:Arial,Helvetica,sans-serif;font-size:20px;font-weight:700;line-height:1.1}
+  .lblcard svg{width:44px;height:44px;margin:7px auto 5px;display:block}
+  .lblcard span{font-size:11px;font-weight:700;color:var(--text-2)}
+  @page{size:2.25in 3in;margin:0}
   @media print{
-    body{background:#fff}
+    html,body{background:#fff;margin:0;padding:0}
     .appbar,.wrap{display:none !important}
-    #printArea{display:grid;grid-template-columns:repeat(3,1fr);gap:0}
-    .label{border:1px dashed #bbb;padding:10px 12px 8px;text-align:center;break-inside:avoid;page-break-inside:avoid}
-    .label .code{font-family:Arial,Helvetica,sans-serif;font-weight:900;font-size:30px;letter-spacing:.02em;line-height:1.1}
-    .label .where{font-family:Arial,Helvetica,sans-serif;font-size:10px;color:#444;margin-bottom:4px}
-    .label svg{width:100%;height:54px;display:block}
+    #printArea{display:block}
+    .plabel{width:2.25in;height:3in;position:relative;overflow:hidden;break-after:page;page-break-after:always}
+    .plabel:last-child{break-after:auto;page-break-after:auto}
+    .plabel .code{position:absolute;left:0;right:0;top:0.62in;text-align:center;font-family:Arial,Helvetica,sans-serif;font-size:48pt;font-weight:700;line-height:1;white-space:nowrap;letter-spacing:-.01em;color:#000}
+    .plabel .qr{position:absolute;left:0.76355in;top:1.62562in;width:0.72414in;height:0.72414in}
+    .plabel .qr svg{display:block;width:100%;height:100%}
   }
 </style>
 
@@ -99,7 +107,8 @@
 
   <h2>Slot labels</h2>
   <div class="notice" style="margin-top:0">
-    <div class="row"><select id="lblArea"></select><button class="btn secondary" id="lblBtn">Print labels</button><span class="muted">One barcode label per slot, three across on plain paper. The gun reads them on its Inventory screen.</span></div>
+    <div class="row"><select id="lblArea"></select><button class="btn" id="lblBtn">Print all</button><span class="muted">One label per page, 2.25 x 3 inches: the slot and its QR code. Click one label below to print only that one.</span></div>
+    <div class="lblgrid" id="lblGrid"></div>
   </div>
 
   <h2>Read the Inventory Key workbook into the map</h2>
@@ -125,6 +134,7 @@
   const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read' };
   let view = null, me = 'Office';
   // The lots Cultivera has on hand with no slot: off the page unless asked for (the choice is kept on this computer).
+  let wantArea = '';   // the area just added to: its labels are shown next
   let showStock = false; try { showStock = localStorage.getItem('inventoryShowStock') === '1'; } catch (e) {}
   $('stockToggle').onclick = e => { e.preventDefault(); showStock = !showStock; try { localStorage.setItem('inventoryShowStock', showStock ? '1' : '0'); } catch (e2) {} if (view) render(); };
 
@@ -158,7 +168,10 @@
     $('unCount').textContent = c.unplaced;
     const empties = []; v.areas.forEach(a => a.slots.forEach(s => { if (!s.lot) empties.push(s.code); }));
     $('areaList').innerHTML = v.areas.map(a => '<option value="' + esc(a.name) + '">').join('');
-    $('lblArea').innerHTML = '<option value="">Every area (' + c.slots + ' labels)</option>' + v.areas.map(a => '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (' + a.slots.length + ')</option>').join('');
+    { const sel = $('lblArea'), was = sel.value;
+      sel.innerHTML = v.areas.map(a => '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (' + a.slots.length + ')</option>').join('') + '<option value="*">Every area (' + c.slots + ')</option>';
+      const pick = [wantArea, was].find(x => x && [...sel.options].some(o => o.value === x)); if (pick) sel.value = pick; wantArea = '';
+      renderLabels(); }
     let dl = $('emptyList'); if (!dl) { dl = document.createElement('datalist'); dl.id = 'emptyList'; document.body.appendChild(dl); }
     dl.innerHTML = empties.map(x => '<option value="' + esc(x) + '">').join('');
     renderUnplaced(); renderAreas(); renderLog();
@@ -226,7 +239,7 @@
 
   $('unFilter').oninput = renderUnplaced; $('slFilter').oninput = renderAreas; $('slEmptyOnly').onchange = renderAreas;
   $('addBtn').onclick = async () => {
-    try { const r = await call('/api/slots/add', { area: $('addArea').value, codes: $('addCodes').value, by: me }); say(r.added + ' slot' + (r.added === 1 ? '' : 's') + ' added' + (r.skipped.length ? '; already on the map: ' + r.skipped.join(', ') : '') + '.', r.added > 0); if (r.added) $('addCodes').value = ''; load(); }
+    try { const r = await call('/api/slots/add', { area: $('addArea').value, codes: $('addCodes').value, by: me }); say(r.added + ' slot' + (r.added === 1 ? '' : 's') + ' added' + (r.skipped.length ? '; already on the map: ' + r.skipped.join(', ') : '') + '.' + (r.added ? ' Their labels are under Slot labels.' : ''), r.added > 0); if (r.added) { wantArea = $('addArea').value.trim(); $('addCodes').value = ''; } load(); }
     catch (e) { say(e.message, false); }
   };
   $('modeBtn').onclick = async () => {
@@ -253,24 +266,93 @@
   $('wbPreview').onclick = () => workbook(false);
   $('wbApply').onclick = () => { if (confirm('Add the workbook\'s slots to the map and place the lots marked Place' + ($('wbNames').checked ? ' and By name' : '') + '?')) workbook(true); };
 
-  /* ---------- slot labels (Code 128, set B) ---------- */
-  const C128 = ["212222","222122","222221","121223","121322","131222","122213","122312","132212","221213","221312","231212","112232","122132","122231","113222","123122","123221","223211","221132","221231","213212","223112","312131","311222","321122","321221","312212","322112","322211","212123","212321","232121","111323","131123","131321","112313","132113","132311","211313","231113","231311","112133","112331","132131","113123","113321","133121","313121","211331","231131","213113","213311","213131","311123","311321","331121","312113","312311","332111","314111","221411","431111","111224","111422","121124","121421","141122","141221","112214","112412","122114","122411","142112","142211","241211","221114","413111","241112","134111","111242","121142","121241","114212","124112","124211","411212","421112","421211","212141","214121","412121","111143","111341","131141","114113","114311","411113","411311","113141","114131","311141","411131","211412","211214","211232","2331112"];
-  function code128(text) {
-    const vals = [104]; for (const ch of text) { const v = ch.charCodeAt(0) - 32; if (v < 0 || v > 94) throw new Error('That slot name cannot be made into a barcode: ' + text); vals.push(v); }
-    vals.push(vals.reduce((sum, v, i) => sum + (i ? v * i : v), 0) % 103, 106);
-    let x = 10, rects = '';
-    for (const v of vals) { const w = C128[v]; for (let i = 0; i < w.length; i++) { const n = +w[i]; if (i % 2 === 0) rects += '<rect x="' + x + '" y="0" width="' + n + '" height="10"/>'; x += n; } }
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + (x + 10) + ' 10" preserveAspectRatio="none">' + rects + '</svg>';
+  /* ---------- slot labels: the slot and a QR code of it (version 1, alphanumeric), one 2.25 x 3 inch page each ---------- */
+  const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+  const LEVELS = [{ name: 'H', bits: 2, data: 9, ec: 17, cap: 10 }, { name: 'Q', bits: 3, data: 13, ec: 13, cap: 16 }, { name: 'M', bits: 0, data: 16, ec: 10, cap: 20 }, { name: 'L', bits: 1, data: 19, ec: 7, cap: 25 }];
+  const gfMul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+  function rsDivisor(deg) { const r = new Array(deg).fill(0); r[deg - 1] = 1; let root = 1; for (let i = 0; i < deg; i++) { for (let j = 0; j < deg; j++) { r[j] = gfMul(r[j], root); if (j + 1 < deg) r[j] ^= r[j + 1]; } root = gfMul(root, 2); } return r; }
+  function rsRemainder(data, div) { const r = div.map(() => 0); for (const b of data) { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => { r[i] ^= gfMul(c, f); }); } return r; }
+  function qrCodewords(text, level) {
+    const bits = [], put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+    put(2, 4); put(text.length, 9);
+    for (let i = 0; i < text.length; i += 2) { const a = ALNUM.indexOf(text[i]); if (i + 1 < text.length) put(a * 45 + ALNUM.indexOf(text[i + 1]), 11); else put(a, 6); }
+    const cap = level.data * 8;
+    put(0, Math.min(4, cap - bits.length)); put(0, (8 - bits.length % 8) % 8);
+    for (let p = 0xEC; bits.length < cap; p ^= 0xEC ^ 0x11) put(p, 8);
+    const data = []; for (let i = 0; i < bits.length; i += 8) data.push(bits.slice(i, i + 8).reduce((a, b) => a << 1 | b, 0));
+    return data.concat(rsRemainder(data, rsDivisor(level.ec)));
+  }
+  const formatBits = (levelBits, mask) => { const d = levelBits << 3 | mask; let rem = d; for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537); return (d << 10 | rem) ^ 0x5412; };
+  const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0, (x, y) => (x + y) % 3 === 0, (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0, (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+  function penalty(m) {
+    const N = m.length; let p = 0, dark = 0; const lines = [];
+    for (let i = 0; i < N; i++) { lines.push(m[i].map(d => d ? '1' : '0').join('')); lines.push(m.map(r => r[i] ? '1' : '0').join('')); }
+    for (const s of lines) {
+      for (const run of s.match(/0+|1+/g)) if (run.length >= 5) p += run.length - 2;
+      for (const pat of ['10111010000', '00001011101']) { let k = -1; while ((k = s.indexOf(pat, k + 1)) >= 0) p += 40; }
+    }
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { if (m[y][x]) dark++; if (y < N - 1 && x < N - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) p += 3; }
+    return p + Math.floor(Math.abs(dark * 100 / (N * N) - 50) / 5) * 10;
+  }
+  function qrMatrix(text) {
+    const level = LEVELS.find(l => text.length <= l.cap);
+    if (!text || !level || [...text].some(c => ALNUM.indexOf(c) < 0)) throw new Error('cannot make a QR code of: ' + text);
+    const cw = qrCodewords(text, level), N = 21;
+    const base = Array.from({ length: N }, () => new Array(N).fill(false)), fn = Array.from({ length: N }, () => new Array(N).fill(false));
+    const setF = (m, x, y, d) => { if (x < 0 || y < 0 || x >= N || y >= N) return; m[y][x] = d; fn[y][x] = true; };
+    for (let i = 0; i < N; i++) { setF(base, 6, i, i % 2 === 0); setF(base, i, 6, i % 2 === 0); }
+    for (const [cx, cy] of [[3, 3], [N - 4, 3], [3, N - 4]]) for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) { const d = Math.max(Math.abs(dx), Math.abs(dy)); setF(base, cx + dx, cy + dy, d !== 2 && d !== 4); }
+    const drawFormat = (m, mask) => {
+      const b = formatBits(level.bits, mask), bit = i => ((b >>> i) & 1) === 1;
+      for (let i = 0; i <= 5; i++) setF(m, 8, i, bit(i));
+      setF(m, 8, 7, bit(6)); setF(m, 8, 8, bit(7)); setF(m, 7, 8, bit(8));
+      for (let i = 9; i < 15; i++) setF(m, 14 - i, 8, bit(i));
+      for (let i = 0; i < 8; i++) setF(m, N - 1 - i, 8, bit(i));
+      for (let i = 8; i < 15; i++) setF(m, 8, N - 15 + i, bit(i));
+      setF(m, 8, N - 8, true);
+    };
+    drawFormat(base, 0);
+    let k = 0;
+    for (let right = N - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < N; vert++) for (let j = 0; j < 2; j++) {
+        const x = right - j, y = ((right + 1) & 2) === 0 ? N - 1 - vert : vert;
+        if (!fn[y][x] && k < cw.length * 8) { base[y][x] = ((cw[k >>> 3] >>> (7 - (k & 7))) & 1) === 1; k++; }
+      }
+    }
+    if (k !== cw.length * 8) throw new Error('QR placement');
+    let best = null;
+    for (let mask = 0; mask < 8; mask++) {
+      const m = base.map(r => r.slice());
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (!fn[y][x] && MASKS[mask](x, y)) m[y][x] = !m[y][x];
+      drawFormat(m, mask);
+      const p = penalty(m); if (!best || p < best.p) best = { p, m, mask, level: level.name };
+    }
+    return best;
+  }
+  function qrSvg(m) {
+    let d = ''; const N = m.length;
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (m[y][x]) { let e = x; while (e + 1 < N && m[y][e + 1]) e++; d += 'M' + x + ' ' + y + 'h' + (e - x + 1) + 'v1h-' + (e - x + 1) + 'z'; x = e; }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + N + ' ' + N + '" shape-rendering="crispEdges"><path d="' + d + '"/></svg>';
   }
   const keyOf = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  $('lblBtn').onclick = () => {
-    const area = $('lblArea').value, list = [];
-    view.areas.forEach(a => { if (!area || a.name === area) a.slots.forEach(s => list.push({ code: s.code, area: a.name })); });
-    if (!list.length) return say('There are no slots to print.', false);
-    try { $('printArea').innerHTML = list.map(s => '<div class="label"><div class="code">' + esc(s.code) + '</div><div class="where">' + esc(s.area) + '</div>' + code128(keyOf(s.code)) + '</div>').join(''); window.print(); }
+  const qrOf = code => qrSvg(qrMatrix(keyOf(code)).m);
+  function printLabels(codes) {
+    if (!codes.length) return say('There are no slots to print.', false);
+    try { $('printArea').innerHTML = codes.map(c => '<div class="plabel"><div class="code">' + esc(c) + '</div><div class="qr">' + qrOf(c) + '</div></div>').join(''); window.print(); }
     catch (e) { say(e.message, false); }
-  };
-  window.SlotLabels = { code128, keyOf };
+  }
+  function labelCodes() { const area = $('lblArea').value, list = []; if (view) view.areas.forEach(a => { if (area === '*' || a.name === area) a.slots.forEach(sl => list.push(sl.code)); }); return list; }
+  function renderLabels() {
+    const codes = labelCodes(); let html = '';
+    $('lblBtn').textContent = 'Print all ' + codes.length + (codes.length === 1 ? ' label' : ' labels');
+    for (const c of codes) { try { html += '<button type="button" class="lblcard" data-label="' + esc(c) + '" title="Print only ' + esc(c) + '"><b>' + esc(c) + '</b>' + qrOf(c) + '<span>Print</span></button>'; } catch (e) {} }
+    $('lblGrid').innerHTML = html || '<div class="muted">No slots here yet.</div>';
+  }
+  $('lblArea').onchange = renderLabels;
+  $('lblBtn').onclick = () => printLabels(labelCodes());
+  $('lblGrid').onclick = e => { const b = e.target.closest('[data-label]'); if (b) printLabels([b.dataset.label]); };
+  window.SlotLabels = { qrMatrix, qrSvg, keyOf };
 
   load();
 })();
