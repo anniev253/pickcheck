@@ -138,9 +138,9 @@ Order of precedence: barcode on the sheet, then item name + type, then the produ
 
 `/api/health` reports whether the workbook loaded and how many rows each tab contributed.
 
-## Slot map: where every lot sits (`/slots`)
+## Inventory: where every lot sits (`/inventory`)
 
-The slot map takes over from the Inventory Key spreadsheet. It is kept on the bridge (`data/slots.json`), not in a
+The Inventory page (the slot map; the old address `/slots` still opens it) takes over from the Inventory Key spreadsheet. It is kept on the bridge (`data/slots.json`), not in a
 workbook, and it holds **one lot per slot**. Until it is switched on it runs alongside the spreadsheet and changes nothing
 on pick lists, so it can be filled in and checked first.
 
@@ -148,22 +148,22 @@ on pick lists, so it can be filled in and checked first.
   released yet (`POST /v1/product/available-products`, `POST /v1/product/available-batchs/{productId}`, and the pick
   lists of unreleased orders). It is read again every 10 minutes at most. "To pick" is what orders hold that the gun has
   not finished picking.
-- **Putting a lot in a slot.** On the gun: Home, **Slots**, scan the lot label and the slot label in either order. With no
-  label to scan, type the slot (`HC 01`) or the lot's last digits. On `/slots`: type a slot next to a lot, or a lot next
+- **Putting a lot in a slot.** On the gun: Home, **Inventory**, scan the lot label and the slot label in either order. With no
+  label to scan, type the slot (`HC 01`) or the lot's last digits. On `/inventory`: type a slot next to a lot, or a lot next
   to an empty slot. A lot put in a new slot leaves its old one. A slot that holds another lot asks before it is replaced.
 - **When a slot empties.** When its lot is moved, when someone takes it out by hand, or when its count reaches 0: none for
   sale and none waiting to be picked, on two stock readings at least 20 minutes apart. Nothing is emptied while Cultivera
   cannot be read. There is no "move to overstock below N units" rule.
 - **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away: the gun asks first, and the lot is
   left alone until Cultivera lists it.
-- **Slots** are added on `/slots` (`HC 01-36` adds a range) and an empty slot can be removed there. **Slot labels**
+- **Slots** are added on `/inventory` (`HC 01-36` adds a range) and an empty slot can be removed there. **Slot labels**
   print from the same page: one Code 128 barcode per slot.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places
   each row whose barcode points at exactly one lot in stock. Rows with no barcode are placed only if asked, and only when
   exactly one lot in stock has that name. It never moves or overwrites a lot already on the map.
-- **Switching over.** "Switch pick lists to the slot map" on `/slots` (config `slotMap.use`). From then on the gun shows
+- **Switching over.** "Switch pick lists to this page" on `/inventory` (config `slotMap.use`). From then on the gun shows
   each lot's slot from the map, and a lot with no slot shows only its product line. It can be switched back.
-- Every change is kept in `data/slot-log.jsonl` and listed at the bottom of `/slots`.
+- Every change is kept in `data/slot-log.jsonl` and listed at the bottom of `/inventory`.
 
 ## If the warehouse PC goes down
 

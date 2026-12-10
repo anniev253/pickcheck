@@ -1,4 +1,4 @@
-<title>Oleum Orders · Slots</title>
+<title>Oleum Orders · Inventory</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&family=Nunito+Sans:wght@400;500;600;700;800&display=swap">
 <style>
@@ -66,9 +66,9 @@
   }
 </style>
 
-<div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Slots</span><nav><a href="/reports">Reports</a><a href="/slots" class="on">Slots</a><a href="/admin">Admin</a><a href="/">Pick app</a></nav></div>
+<div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Inventory</span><nav><a href="/reports">Reports</a><a href="/inventory" class="on">Inventory</a><a href="/admin">Admin</a><a href="/">Pick app</a></nav></div>
 <div class="wrap">
-  <h1>Slot map</h1>
+  <h1>Inventory</h1>
   <div class="muted" style="margin-top:4px">Where every lot sits. One lot per slot. A slot empties when its lot is moved, taken out by hand, or its count reaches 0 in Cultivera.</div>
   <div id="msg"></div>
   <div class="notice" id="modeBox" style="display:none">
@@ -97,7 +97,7 @@
 
   <h2>Slot labels</h2>
   <div class="notice" style="margin-top:0">
-    <div class="row"><select id="lblArea"></select><button class="btn secondary" id="lblBtn">Print labels</button><span class="muted">One barcode label per slot, three across on plain paper. The gun reads them on its Slots screen.</span></div>
+    <div class="row"><select id="lblArea"></select><button class="btn secondary" id="lblBtn">Print labels</button><span class="muted">One barcode label per slot, three across on plain paper. The gun reads them on its Inventory screen.</span></div>
   </div>
 
   <h2>Read the Inventory Key workbook into the map</h2>
@@ -138,9 +138,9 @@
   function render() {
     const v = view, c = v.counts;
     $('modeBox').style.display = 'block';
-    $('modeTitle').textContent = v.use ? 'Pick lists read their locations from this slot map.' : 'Pick lists still read their locations from the Inventory Key workbook.';
+    $('modeTitle').textContent = v.use ? 'Pick lists read their locations from this page.' : 'Pick lists still read their locations from the Inventory Key workbook.';
     $('modeText').textContent = v.use ? 'A lot with no slot shows only its product line on the gun.' : 'Fill in and check the map first. Switching over is one button, and it can be switched back.';
-    $('modeBtn').textContent = v.use ? 'Go back to the workbook' : 'Switch pick lists to the slot map';
+    $('modeBtn').textContent = v.use ? 'Go back to the workbook' : 'Switch pick lists to this page';
     $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty], ['Lots with no slot', c.unplaced, c.unplaced > 0], ['In a slot, gone from stock', c.gone, c.gone > 0]]
       .map(([k, n, bad]) => '<div class="tot' + (bad ? ' bad' : '') + '"><div class="k">' + k + '</div><div class="v">' + n + '</div></div>').join('');
     $('stockLine').innerHTML = v.stock ? 'Stock read from Cultivera ' + esc(when(v.stock.at)) + ': ' + v.stock.lots + ' lots on hand (for sale, or waiting to be picked for one of ' + v.stock.orders + ' open orders). <a href="#" id="again">Read again</a>'
@@ -222,8 +222,8 @@
   };
   $('modeBtn').onclick = async () => {
     const to = !view.use;
-    if (!confirm(to ? 'Switch pick lists to the slot map?\n\nThe gun will show each lot\'s slot from this page. A lot with no slot will show only its product line. The workbook is no longer read for pick lists.' : 'Go back to the workbook for pick-list locations?')) return;
-    try { await call('/api/settings/slot-map', { use: to }); say(to ? 'Pick lists now read the slot map.' : 'Pick lists read the workbook again.', true); load(); } catch (e) { say(e.message, false); }
+    if (!confirm(to ? 'Switch pick lists to the Inventory page?\n\nThe gun will show each lot\'s slot from this page. A lot with no slot will show only its product line. The workbook is no longer read for pick lists.' : 'Go back to the workbook for pick-list locations?')) return;
+    try { await call('/api/settings/slot-map', { use: to }); say(to ? 'Pick lists now read the Inventory page.' : 'Pick lists read the workbook again.', true); load(); } catch (e) { say(e.message, false); }
   };
 
   /* ---------- workbook ---------- */

@@ -1694,7 +1694,7 @@ const slots = (() => {
   // replace is set (the gun asks first). force: a lot Cultivera does not list yet (packaged, not yet for sale).
   async function put(b) {
     const by = who(b.by), slot = bySlot(b.slot);
-    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '". Slots are added on the Slots page.');
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '". Slots are added on the Inventory page.');
     const s = await stock.get(), f = stock.find(s, b.lot), d = String(b.lot || '').replace(/\D/g, '');
     let lot;
     if (f.lot) lot = f.lot;
@@ -1976,7 +1976,7 @@ const server = http.createServer(async (req, res) => {
     if (isGet && (p === '/' || p === '/pickcheck.html' || p === '/index.html')) return page(res, APP_HTML);
     if (isGet && p === '/reports') return page(res, REPORTS_HTML);
     if (isGet && p === '/admin') return page(res, path.join(STATIC_DIR, 'admin.html'));   // lives in static/ so the updater ships it
-    if (isGet && p === '/slots') return page(res, path.join(ROOT, 'slots.html'));          // the slot map: where every lot sits
+    if (isGet && (p === '/inventory' || p === '/slots')) return page(res, path.join(ROOT, 'slots.html'));          // the slot map: where every lot sits
     if (isGet && p === '/rebrand') return page(res, path.join(ROOT, 'rebrand.html'));    // sales team's rebrand photo checklist (built by the Rebrand Audit tools)
     if (isGet && /^\/picklist\/\d+$/.test(p)) return page(res, path.join(ROOT, 'picklist.html'));
     if (isGet && p.startsWith('/static/')) {
