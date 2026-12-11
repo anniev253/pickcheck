@@ -1673,6 +1673,20 @@ const slots = (() => {
   const save = () => { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(FILE + '.tmp', JSON.stringify(data, null, 1)); fs.renameSync(FILE + '.tmp', FILE); };
   const bySlot = code => { const k = keyOf(code); return k ? load().slots.find(s => keyOf(s.code) === k) : null; };
   const byLot = bc => load().slots.find(s => s.lot && s.lot.barcode === bc);
+  // A lot on the map that Cultivera has never listed (put away before it was for sale), found by the digits typed or scanned.
+  const pending = (s, d) => load().slots.find(x => x.lot && !x.lot.seen && !s.lots.has(x.lot.barcode) && (x.lot.barcode.endsWith(d) || d.endsWith(x.lot.barcode)));
+  // Such a lot, put away under its last digits, takes its real barcode and name once Cultivera lists exactly one lot ending in them.
+  function link(s) {
+    let changed = false;
+    for (const slot of load().slots) {
+      const l = slot.lot; if (!l || l.seen || l.barcode.length >= 17) continue;
+      const hits = [...s.lots.values()].filter(x => x.barcode.endsWith(l.barcode));
+      if (hits.length !== 1 || byLot(hits[0].barcode)) continue;
+      l.barcode = hits[0].barcode; l.product = hits[0].product; l.line = hits[0].line || ''; l.seen = true; changed = true;
+      record('linked', 'bridge', slot, l, 'Cultivera now lists this lot');
+    }
+    return changed;
+  }
   const who = v => clip(v, 60) || cfg.pickerName;
   // Every change is kept in data/slot-log.jsonl (its own file: these are not order events).
   function record(what, by, slot, lot, detail) {
@@ -1695,13 +1709,21 @@ const slots = (() => {
   async function put(b) {
     const by = who(b.by), slot = bySlot(b.slot);
     if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '". Slots are added on the Inventory page.');
-    const s = await stock.get(), f = stock.find(s, b.lot), d = String(b.lot || '').replace(/\D/g, '');
+    const d = String(b.lot || '').replace(/\D/g, '');
+    let s = await stock.get(), f = stock.find(s, b.lot);
+    // Not on the list: read Cultivera again before saying so (a lot made for sale a few minutes ago is not on an older list).
+    if (!f.lot && !f.many && d.length >= 4 && Date.now() - s.at > 2 * 60000) { try { s = await stock.get(0); f = stock.find(s, b.lot); } catch (e) {} }
     let lot;
     if (f.lot) lot = f.lot;
     else if (f.many) throw httpError(409, 'Those digits match ' + f.many.length + ' lots in stock. Scan the label, or type more digits.');
-    else if (d.length === 17 && b.force === true) lot = { barcode: d, product: clip(b.product, 120) || 'Lot not listed in Cultivera yet', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true };
-    else if (d.length === 17) return { ok: false, notListed: true, lot: { barcode: d }, slot: pubSlot(slot, s) };
-    else throw httpError(404, 'No lot in stock ends in ' + (d || '(nothing)') + '. Scan the label, or type the whole barcode.');
+    else if (d.length < 4 || d.length > 17) throw httpError(400, 'Scan the lot label, or type at least the last 4 digits of its barcode.');
+    else {
+      // Cultivera does not list it (just packaged, not for sale yet). It can still be put away, under the digits given.
+      const held = pending(s, d);
+      if (held) { if (d.length > held.lot.barcode.length) { held.lot.barcode = d; save(); } lot = { barcode: held.lot.barcode, product: held.lot.product, line: held.lot.line || '', units: 0, onOrders: 0, toPick: 0, unknown: true }; }
+      else if (b.force === true) lot = { barcode: d, product: clip(b.product, 120) || 'Lot not listed in Cultivera yet', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true };
+      else return { ok: false, notListed: true, lot: { barcode: d }, slot: pubSlot(slot, s) };
+    }
     if (slot.lot && slot.lot.barcode === lot.barcode) return { ok: true, same: true, slot: pubSlot(slot, s) };
     if (slot.lot && b.replace !== true) return { ok: false, occupied: true, slot: pubSlot(slot, s), lot: pubLot(lot) };
     const from = byLot(lot.barcode), old = slot.lot;
@@ -1750,6 +1772,7 @@ const slots = (() => {
   async function view(o) {
     let s = null, err = '';
     try { s = await stock.get(o && o.refresh ? 0 : undefined); } catch (e) { err = e.message; }
+    if (s && link(s)) save();
     const areas = [], placed = new Set(); let filled = 0, gone = 0;
     for (const slot of load().slots) {
       let a = areas.find(x => x.name === (slot.area || '')); if (!a) areas.push(a = { name: slot.area || '', slots: [] });
@@ -1772,7 +1795,7 @@ const slots = (() => {
       const f = stock.find(s, d);
       if (f.lot) { const at = byLot(f.lot.barcode); return { kind: 'lot', lot: pubLot(f.lot), slot: at ? at.code : '' }; }
       if (f.many) return { kind: 'many', count: f.many.length, code: d };
-      if (d.length === 17) { const at = byLot(d); return { kind: 'lot', lot: { barcode: d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' }; }
+      if (d.length <= 17) { const at = pending(s, d) || byLot(d); return { kind: 'lot', lot: { barcode: at ? at.lot.barcode : d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' }; }
     }
     return { kind: 'unknown', code: clip(raw, 40) };
   }
@@ -1782,11 +1805,11 @@ const slots = (() => {
   // missing from two stock lists in a row, at least 20 minutes apart. A lot Cultivera has never listed (put away before it
   // was for sale) is left alone until it has been seen once.
   async function sweep() {
-    if (cfg.slotMap.autoClear === false || !load().slots.some(s => s.lot)) return;
+    if (!load().slots.some(s => s.lot)) return;
     let s; try { s = await stock.get(9 * 60000); } catch (e) { return; }
     if (Date.now() - s.at > 15 * 60000) return;                         // an old list (Cultivera unreachable) proves nothing
-    let changed = false;
-    for (const slot of data.slots) {
+    let changed = link(s);
+    if (cfg.slotMap.autoClear !== false) for (const slot of data.slots) {
       const l = slot.lot; if (!l) continue;
       const live = s.lots.get(l.barcode);
       if (live && !l.seen) { l.seen = true; l.product = live.product; l.line = live.line; changed = true; }

@@ -131,7 +131,7 @@
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const bcHtml = bc => '<span class="bc" title="' + esc(bc) + '">…<b>' + esc(bc.slice(-6)) + '</b></span>';
   const when = iso => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read' };
+  const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read', linked: 'Matched to Cultivera' };
   let view = null, me = 'Office';
   // The lots Cultivera has on hand with no slot: off the page unless asked for (the choice is kept on this computer).
   let wantArea = '';   // the area just added to: its labels are shown next
@@ -218,7 +218,11 @@
     try {
       const r = await call('/api/slots/put', Object.assign({ slot, lot, by: me, how: 'office' }, extra || {}));
       if (r.occupied) { if (confirm(r.slot.code + ' holds ' + r.slot.lot.product + '.\n\nTake that out and put ' + r.lot.product + ' there instead?')) return put(slot, lot, Object.assign({}, extra, { replace: true })); return; }
-      if (r.notListed) { if (confirm('Cultivera does not list lot ' + r.lot.barcode + ' (nothing for sale, not on an open order).\n\nPut it in ' + r.slot.code + ' anyway? It will be left alone until Cultivera lists it.')) return put(slot, lot, Object.assign({}, extra, { force: true })); return; }
+      if (r.notListed) {
+        const name = prompt('Cultivera does not list a lot ending in ' + r.lot.barcode.slice(-6) + ' yet (not for sale, not on an open order).\n\nTo put it in ' + r.slot.code + ' anyway, type the product name and press OK. It takes its real name and counts when Cultivera lists it.', '');
+        if (name === null) return;
+        return put(slot, lot, Object.assign({}, extra, { force: true, product: name.trim() }));
+      }
       say(r.same ? r.slot.code + ' already holds that lot.' : r.slot.lot.product + ' is in ' + r.slot.code + (r.movedFrom ? ' (moved from ' + r.movedFrom + ')' : '') + '.', true);
       load();
     } catch (e) { say(e.message, false); }

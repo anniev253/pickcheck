@@ -154,8 +154,9 @@ on pick lists, so it can be filled in and checked first.
 - **When a slot empties.** When its lot is moved, when someone takes it out by hand, or when its count reaches 0: none for
   sale and none waiting to be picked, on two stock readings at least 20 minutes apart. Nothing is emptied while Cultivera
   cannot be read. There is no "move to overstock below N units" rule.
-- **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away: the gun asks first, and the lot is
-  left alone until Cultivera lists it.
+- **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away, by its whole barcode or its last
+  digits: the gun asks first, the page asks for the product name. The lot is left alone until Cultivera lists a lot ending
+  in those digits, and then takes its real barcode, name and counts.
 - **Slots** are added on `/inventory` (`HC 01-36` adds a range). The page has no button to remove a slot. **Slot labels**
   print from the same page, one 2.25 x 3 inch landscape page per label (the slot and a QR code of it): all of an area, or one label.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places
