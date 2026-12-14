@@ -827,6 +827,7 @@ const App = (() => {
     slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; slotQueue = [];
     show('scr-slots'); document.activeElement && document.activeElement.blur();
     $('slotResult').className = 'result'; renderSlots();
+    setTimeout(focusWedge, 50);   // the gun's scanner types into the focused field: without this a scan here goes nowhere
   }
   function slotSay(good, title, sub) { const r = $('slotResult'); r.className = 'result ' + (good ? 'ok' : 'err'); r.innerHTML = esc(title) + (sub ? '<span class="sub">' + esc(sub) + '</span>' : ''); beep(good); }
   function renderSlots() {
@@ -896,7 +897,7 @@ const App = (() => {
     if (what !== 'put') slotJob.extra[what] = true;
     await slotPut();
   }
-  function slotTyped() { const el = $('slotEntry'), v = el.value.trim(); el.value = ''; el.blur(); if (v) slotScan(v); }
+  function slotTyped() { const el = $('slotEntry'), v = el.value.trim(); el.value = ''; el.blur(); setTimeout(focusWedge, 50); if (v) slotScan(v); }
 
   /* ---------- orders leaving the facility ---------- */
   // "Picked up" = the order has left the building: mark it Picked up on the Hub calendar and release it in Cultivera.
@@ -1247,7 +1248,7 @@ const App = (() => {
   /* ---------- scanner (DataWedge keystroke) capture ----------
      A scan arrives as a fast burst of keystrokes. It is committed when Enter/Tab follows OR when the burst goes quiet
      for a moment, so it works whether or not DataWedge is set to "Send ENTER key". Two paths catch the keystrokes:
-     a hidden input that stays focused on the pick screen (Android injects text into the focused field), and a
+     a hidden input that stays focused on the pick screen and the Inventory screen (Android injects text into the focused field), and a
      document-level key listener for when nothing is focused. */
   const wedge = document.createElement('input');
   wedge.id = 'wedgeIn'; wedge.setAttribute('inputmode', 'none'); wedge.setAttribute('autocomplete', 'off'); wedge.setAttribute('aria-hidden', 'true'); wedge.tabIndex = -1;
@@ -1310,7 +1311,7 @@ const App = (() => {
     for (const ch of v) { if (ch === '\n' || ch === '\r' || ch === '\t') commitScan(); else feedChar(ch); }
   });
   function focusWedge() {
-    if (!$('scr-pick').classList.contains('active')) return;
+    if (!$('scr-pick').classList.contains('active') && !$('scr-slots').classList.contains('active')) return;   // the screens that take scans
     const el = document.activeElement, tag = el && el.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;                  // e.g. the Key-in box is open
     try { wedge.focus({ preventScroll: true }); } catch (e) {}
