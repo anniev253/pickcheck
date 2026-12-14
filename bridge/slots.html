@@ -76,7 +76,7 @@
 
 <div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Inventory</span><nav><a href="/reports">Reports</a><a href="/inventory" class="on">Inventory</a><a href="/admin">Admin</a><a href="/">Pick app</a></nav></div>
 <div class="wrap">
-  <h1>Inventory</h1>
+  <div class="row" style="justify-content:space-between"><h1>Inventory</h1><div class="row"><span class="muted" id="readAt"></span><button class="btn secondary" id="readBtn" title="Read Cultivera now">Sync</button></div></div>
   <div class="muted" style="margin-top:4px">Where every lot sits. One lot per slot. A slot empties when its lot is moved, taken out by hand, or its count reaches 0 in Cultivera.</div>
   <div id="msg"></div>
   <div class="notice" id="modeBox" style="display:none">
@@ -147,6 +147,15 @@
     return j;
   }
 
+  // Read Cultivera now instead of waiting for the next reading (the list is kept up to 10 minutes).
+  $('readBtn').onclick = async () => {
+    const b = $('readBtn'); b.disabled = true; b.textContent = 'Syncing…';
+    const before = view && view.stock ? view.stock.at : '';
+    await load(true);
+    b.disabled = false; b.textContent = 'Sync';
+    if (view && view.stock && view.stock.at !== before) say('Synced with Cultivera: ' + view.stock.lots + ' lots on hand.', true);
+    else if (view && view.stockError) say('Cultivera could not be read: ' + view.stockError, false);
+  };
   async function load(refresh) {
     try { view = await call('/api/slots' + (refresh ? '?refresh=1' : '')); render(); }
     catch (e) { say(e.message, false); }
@@ -174,6 +183,7 @@
       renderLabels(); }
     let dl = $('emptyList'); if (!dl) { dl = document.createElement('datalist'); dl.id = 'emptyList'; document.body.appendChild(dl); }
     dl.innerHTML = empties.map(x => '<option value="' + esc(x) + '">').join('');
+    $('readAt').textContent = v.stock ? 'Synced with Cultivera ' + when(v.stock.at) : '';
     renderUnplaced(); renderAreas(); renderLog();
     $('wbBox').style.display = v.workbook ? 'block' : 'none';
   }
