@@ -358,13 +358,13 @@
 
 <!-- ============ SLOTS ============ -->
 <section class="screen" id="scr-slots">
-  <div class="pagetitle"><h2>Inventory</h2><div class="sub" id="slotSub">Scan a lot label, then the slot label.</div></div>
+  <div class="pagetitle"><h2>Inventory</h2><div class="sub" id="slotSub">Scan the item label, then the slot label.</div></div>
   <div class="toolbar" style="margin:0 0 12px">
     <button class="btn small" onclick="App.goHome()">← Home</button>
     <button class="btn small" onclick="App.openSlots()">Start over</button>
   </div>
   <div class="result" id="slotResult"></div>
-  <div class="card" style="margin-bottom:12px"><span class="label">Lot</span><div id="slotLot" class="slotbox"></div></div>
+  <div class="card" style="margin-bottom:12px"><span class="label">Item</span><div id="slotLot" class="slotbox"></div></div>
   <div class="card" style="margin-bottom:12px"><span class="label">Slot</span><div id="slotSlot" class="slotbox"></div></div>
   <div class="card" id="slotAsk" style="display:none;margin-bottom:12px;border-color:var(--warn)"></div>
   <div class="card">
@@ -818,8 +818,9 @@ const App = (() => {
   }
 
   /* ---------- slots: put a lot in a slot, or move it ---------- */
-  // Scan a lot label and a slot label, in either order: the lot goes in that slot and leaves the one it was in. One lot per
-  // slot, so a slot that holds another lot asks before it is replaced. Scans are taken one at a time, in the order made.
+  // Scan the item's label and the slot label (either order). The gun then says what it is about to do and waits for Confirm:
+  // the lot goes in that slot and leaves the one it was in. One lot per slot, so the question says when another lot will be
+  // taken out. Nothing is saved before Confirm. Scans are taken one at a time, in the order made.
   let slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }, slotQueue = [], slotBusy = false;
   const slotPending = () => !!(slotJob.lot || slotJob.slot || slotBusy);
   function openSlots() {
@@ -830,18 +831,18 @@ const App = (() => {
   function slotSay(good, title, sub) { const r = $('slotResult'); r.className = 'result ' + (good ? 'ok' : 'err'); r.innerHTML = esc(title) + (sub ? '<span class="sub">' + esc(sub) + '</span>' : ''); beep(good); }
   function renderSlots() {
     const l = slotJob.lot, sl = slotJob.slot;
-    $('slotLot').innerHTML = !l ? '<span class="slothint">Scan a lot label</span>'
+    $('slotLot').innerHTML = !l ? '<span class="slothint">Scan the item label</span>'
       : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? '' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
     $('slotSlot').innerHTML = !sl ? '<span class="slothint">Scan the slot label, or type it below</span>'
       : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' : 'empty') + '</div>' +
         (sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
     $('slotAsk').style.display = 'none';
-    $('slotSub').textContent = l && !sl ? 'Now scan the slot it goes in.' : sl && !l ? (sl.lot ? 'Scan a lot to put in ' + sl.code + ', or take out what is there.' : 'Now scan the lot that goes in ' + sl.code + '.') : 'Scan a lot label, then the slot label.';
+    $('slotSub').textContent = l && sl ? 'Check it, then tap Confirm.' : l && !sl ? 'Now scan the slot it goes in.' : sl && !l ? (sl.lot ? 'Scan an item to put in ' + sl.code + ', or take out what is there.' : 'Now scan the item that goes in ' + sl.code + '.') : 'Scan the item label, then the slot label.';
   }
-  function slotAsk(text, yes, action) {
+  function slotAsk(text, yes, action, good) {
     const a = $('slotAsk'); a.style.display = 'block';
     a.innerHTML = '<div style="font-weight:700;margin-bottom:12px">' + esc(text) + '</div><div style="display:flex;gap:8px"><button class="btn primary" onclick="App.slotAnswer(\'' + action + '\')">' + esc(yes) + '</button><button class="btn" onclick="App.slotAnswer(\'no\')">Cancel</button></div>';
-    a.scrollIntoView({ block: 'center' }); beep(false);
+    a.scrollIntoView({ block: 'center' }); beep(!!good);
   }
   function slotScan(text) { slotQueue.push(String(text)); if (!slotBusy) slotDrain(); }
   async function slotDrain() {
@@ -857,10 +858,19 @@ const App = (() => {
         else if (r.kind === 'lot') { slotJob.lot = r.lot; slotJob.lotSlot = r.slot; }
         else { slotSay(false, r.kind === 'many' ? 'Type more digits' : 'Not a slot or a lot', r.kind === 'many' ? r.code + ' matches ' + r.count + ' lots in stock' : r.code); continue; }
         slotJob.extra = {}; renderSlots();
-        if (slotJob.lot && slotJob.slot) await slotPut();
+        if (slotJob.lot && slotJob.slot) slotConfirm();
         else { $('slotResult').className = 'result'; beep(true); }
       }
     } finally { slotBusy = false; }
+  }
+  function slotConfirm() {
+    const l = slotJob.lot, sl = slotJob.slot, name = l.product || 'this lot';
+    if (sl.lot && sl.lot.barcode === l.barcode) { slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots(); slotSay(true, name + ' → ' + sl.code, 'It is already there. Scan the next item.'); return; }
+    slotJob.extra = {};
+    let text = slotJob.lotSlot ? 'Move ' + name + ' from ' + slotJob.lotSlot + ' to ' + sl.code + '?' : 'Put ' + name + ' in ' + sl.code + '?';
+    if (sl.lot) { text += ' ' + sl.code + ' holds ' + sl.lot.product + ' now: that will be taken out.'; slotJob.extra.replace = true; }
+    if (l.unknown) { text += ' Cultivera does not list this lot yet.'; slotJob.extra.force = true; }
+    slotAsk(text, 'Confirm', 'put', true);
   }
   async function slotPut() {
     const l = slotJob.lot, sl = slotJob.slot;
@@ -871,7 +881,7 @@ const App = (() => {
     if (r.notListed) return slotAsk('Cultivera does not list this lot yet (nothing for sale, not on an order). Put it in ' + sl.code + ' anyway?', 'Put it there', 'force');
     const name = r.slot.lot.product;
     slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots();
-    slotSay(true, name + ' → ' + r.slot.code, r.same ? 'It was already there.' : r.movedFrom ? 'Moved from ' + r.movedFrom + '.' : r.replaced ? r.replaced + ' was taken out: give it a new slot.' : 'Saved. Scan the next lot.');
+    slotSay(true, name + ' → ' + r.slot.code, r.same ? 'It was already there.' : r.movedFrom ? 'Moved from ' + r.movedFrom + '.' : r.replaced ? r.replaced + ' was taken out: give it a new slot.' : 'Saved. Scan the next item.');
   }
   function slotAskEmpty() { const sl = slotJob.slot; if (sl && sl.lot) slotAsk('Take ' + sl.lot.product + ' out of ' + sl.code + '? It will have no slot until it is put somewhere.', 'Take it out', 'empty'); }
   async function slotAnswer(what) {
@@ -883,7 +893,8 @@ const App = (() => {
       catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Not saved', e.message); }
       return;
     }
-    slotJob.extra[what] = true; await slotPut();
+    if (what !== 'put') slotJob.extra[what] = true;
+    await slotPut();
   }
   function slotTyped() { const el = $('slotEntry'), v = el.value.trim(); el.value = ''; el.blur(); if (v) slotScan(v); }
 
