@@ -62,6 +62,8 @@ function loadConfig() {
   // Slot map (/slots): use = pick lists read their locations from the slot map instead of the Inventory Key workbook
   // (off until switched on); autoClear = a slot empties by itself when its lot is gone from stock.
   out.slotMap = Object.assign({ use: false, autoClear: true }, c.slotMap || {});
+  // report = the weekly email of lots in a slot that clients cannot order (day 1 = Monday, bridge PC time).
+  out.slotMap.report = Object.assign({ on: true, day: 1, hour: 7, minute: 0 }, out.slotMap.report || {});
   return out;
 }
 function saveConfigPatch(patch) {
@@ -875,11 +877,11 @@ const notify = (() => {
     }
     return '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111">' + out.join('\n') + '</div></body></html>';
   }
-  async function send(subject, text) {
+  async function send(subject, text, html) {
     try {
       if (!c().enabled) return record({ ok: false, status: 'disabled', message: 'email notifications are turned off', subject });
       if (!configured()) return record({ ok: false, status: 'unconfigured', message: 'email is not set up', subject });
-      await smtpSend({ host: c().host, port: c().port, user: c().user, password: c().password, from: c().from || c().user, fromName: 'Oleum Orders', to: c().to, subject, text, html: htmlWithButtons(text) });
+      await smtpSend({ host: c().host, port: c().port, user: c().user, password: c().password, from: c().from || c().user, fromName: 'Oleum Orders', to: c().to, subject, text, html: html || htmlWithButtons(text) });
       return record({ ok: true, status: 'sent', message: 'sent to ' + c().to + ': ' + subject, subject });
     } catch (e) { return record({ ok: false, status: 'error', message: e.message, subject }); }
   }
@@ -1684,7 +1686,53 @@ const stock = (() => {
     return hits.length === 1 ? { lot: hits[0] } : hits.length ? { many: hits } : { none: true };
   }
   const inStock = l => !!l && (l.units > 0 || l.toPick > 0);   // still on the shelf: for sale, or waiting to be picked for an order
-  return { get, find, inStock, error: () => lastError, peek: () => snap };
+
+  // Cultivera's Inventory > Batches list (POST /v1/product/get-product-batches/): every lot with stock, whether or not
+  // clients can order it. This is where a lot that is packaged but not for sale yet gets its barcode and product name.
+  // Whether clients can order it is decided one level up, on the Manage Menu page (POST /v1/product/menu, Status 1 =
+  // Available): the lot's parent product is Available there, or it is not. The batch's own Availability flag is not
+  // used. Both are read-only.
+  let menuSnap = null;
+  async function menu(maxAge) {
+    if (menuSnap && Date.now() - menuSnap.at < (maxAge == null ? 10 * 60000 : maxAge)) return menuSnap.ids;
+    const ids = new Set(); let total = Infinity;
+    for (let skip = 0; skip < total && skip < 20000; skip += 1000) {
+      const r = await post('/v1/product/menu', { Page: { take: 1000, skip, page: skip / 1000 + 1, pageSize: 1000, sort: [{ field: 'ProductName', dir: 'asc' }] }, FilterKey: '', Status: 1, ProductLineIds: [], SubProductLineIds: [], ProductTagIds: [], IsNonCannabis: false, InventoryTypeCode: null });
+      const rows = (r && r.Data) || []; total = num(r && r.Count);
+      for (const p of rows) if (p.AvailableForSale !== false) ids.add(Number(p.ProductId));
+      if (rows.length < 1000) break;
+    }
+    menuSnap = { at: Date.now(), ids };
+    return ids;
+  }
+  const batchBody = (take, skip, extra) => Object.assign({ Page: { take, skip, page: skip / take + 1, pageSize: take, sort: [{ field: 'BatchDate', dir: 'desc' }] }, FilterKey: '', Status: 0, Barcode: null, FilterStatus: null,
+    Rooms: [], ShowWithoutStock: false, Locations: [], ProductId: null, ShowNoTestResult: false, HideLockedBatches: false, ShowOnlyExcluded: false, ShowOnlyB2BListed: false, UseScanBarcodes: false, ScanBarcodes: [], IsNonCannabis: false }, extra || {});
+  const batchLot = (b, onMenu) => ({ barcode: String(b.Barcode || '').replace(/\D/g, ''), product: b.ProductName || b.Name || '', line: b.SubProductLine || b.ProductLine || '', units: 0, onOrders: 0, toPick: 0,
+    onHand: num(b.RemainingQuantity), onMenu: onMenu.has(Number(b.ProductId)), notForSale: true });
+  // One lot that is not on the for-sale list, by its whole barcode or its last 4+ digits (Cultivera matches the digits
+  // anywhere in the barcode; only lots that END in them count here).
+  async function batch(code) {
+    const d = String(code || '').replace(/\D/g, '');
+    if (d.length < 4 || d.length > 17) return { none: true };
+    const [r, onMenu] = await Promise.all([post('/v1/product/get-product-batches/', batchBody(200, 0, { Barcode: d })), menu()]);
+    const seen = new Set(), hits = [];
+    for (const b of (r && r.Data) || []) { const l = batchLot(b, onMenu); if (!l.barcode || !l.barcode.endsWith(d) || seen.has(l.barcode)) continue; seen.add(l.barcode); hits.push(l); }
+    return hits.length === 1 ? { lot: hits[0] } : hits.length ? { many: hits } : { none: true };
+  }
+  // The whole Batches list, by barcode (about 3 seconds; kept 10 minutes).
+  let batchSnap = null;
+  async function batches(maxAge) {
+    if (batchSnap && Date.now() - batchSnap.at < (maxAge == null ? 10 * 60000 : maxAge)) return batchSnap;
+    const lots = new Map(), onMenu = await menu(maxAge); let total = Infinity;
+    for (let skip = 0; skip < total && skip < 20000; skip += 2000) {
+      const r = await post('/v1/product/get-product-batches/', batchBody(2000, skip));
+      const rows = (r && r.Data) || []; total = num(r && r.Count);
+      for (const b of rows) { const l = batchLot(b, onMenu); if (l.barcode) lots.set(l.barcode, l); }
+      if (rows.length < 2000) break;
+    }
+    return (batchSnap = { at: Date.now(), lots });
+  }
+  return { get, find, inStock, batch, batches, error: () => lastError, peek: () => snap };
 })();
 
 const slots = (() => {
@@ -1718,7 +1766,10 @@ const slots = (() => {
   function recent(n) {
     try { return fs.readFileSync(LOG, 'utf8').trim().split('\n').slice(-n).reverse().map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { return []; }
   }
-  const pubLot = l => ({ barcode: l.barcode, product: l.product, line: l.line || '', units: l.units || 0, onOrders: l.onOrders || 0, toPick: l.toPick || 0, unknown: !!l.unknown });
+  const pubLot = l => ({ barcode: l.barcode, product: l.product, line: l.line || '', units: l.units || 0, onOrders: l.onOrders || 0, toPick: l.toPick || 0, unknown: !!l.unknown,
+    notForSale: !!l.notForSale, onMenu: !!l.onMenu, onHand: l.onHand || 0 });
+  // A lot that is not on the for-sale list: is it in Cultivera's Batches? When Batches cannot be read the answer is "not found".
+  async function inBatches(d) { try { return await stock.batch(d); } catch (e) { log('Batches lookup: ' + e.message); return { none: true }; } }
   function pubSlot(slot, s) {
     if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null };
     const live = s ? s.lots.get(slot.lot.barcode) : null;
@@ -1740,9 +1791,16 @@ const slots = (() => {
     else if (f.many) throw httpError(409, 'Those digits match ' + f.many.length + ' lots in stock. Scan the label, or type more digits.');
     else if (d.length < 4 || d.length > 17) throw httpError(400, 'Scan the lot label, or type at least the last 4 digits of its barcode.');
     else {
-      // Cultivera does not list it (just packaged, not for sale yet). It can still be put away, under the digits given.
-      const held = pending(s, d);
-      if (held) { if (d.length > held.lot.barcode.length) { held.lot.barcode = d; save(); } lot = { barcode: held.lot.barcode, product: held.lot.product, line: held.lot.line || '', units: 0, onOrders: 0, toPick: 0, unknown: true }; }
+      // Not for sale and not on an open order. If Cultivera's Batches has it (packaged, not on the menu yet) it is put away
+      // under its real barcode and name. Otherwise it can still be put away under the digits given.
+      const held = pending(s, d), bf = await inBatches(d);
+      if (bf.many) throw httpError(409, 'Those digits match ' + bf.many.length + ' lots in Cultivera. Scan the label, or type more digits.');
+      if (bf.lot) {
+        // the same lot may already sit in a slot under its last digits only: it takes its real barcode and name first
+        if (held && held.lot.barcode !== bf.lot.barcode && bf.lot.barcode.endsWith(held.lot.barcode) && !byLot(bf.lot.barcode)) { held.lot.barcode = bf.lot.barcode; held.lot.product = bf.lot.product; held.lot.line = bf.lot.line; save(); }
+        lot = bf.lot;
+      }
+      else if (held) { if (d.length > held.lot.barcode.length) { held.lot.barcode = d; save(); } lot = { barcode: held.lot.barcode, product: held.lot.product, line: held.lot.line || '', units: 0, onOrders: 0, toPick: 0, unknown: true }; }
       else if (b.force === true) lot = { barcode: d, product: clip(b.product, 120) || 'Lot not listed in Cultivera yet', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true };
       else return { ok: false, notListed: true, lot: { barcode: d }, slot: pubSlot(slot, s) };
     }
@@ -1751,9 +1809,10 @@ const slots = (() => {
     const from = byLot(lot.barcode), old = slot.lot;
     if (old) record('out', by, slot, old, 'replaced by ' + lot.product);
     if (from) from.lot = null;
-    slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: clip(b.how, 20) || 'scan', seen: !lot.unknown };
-    save(); record(from ? 'move' : 'put', by, slot, slot.lot, from ? 'from ' + from.code : (lot.unknown ? 'not listed in Cultivera yet' : ''));
-    return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '' };
+    const state = lot.unknown ? 'not listed in Cultivera yet' : lot.notForSale ? (lot.onMenu ? 'none of this lot for sale right now' : 'product not available for sale yet') : '';
+    slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: clip(b.how, 20) || 'scan', seen: !(lot.unknown || lot.notForSale) };
+    save(); record(from ? 'move' : 'put', by, slot, slot.lot, [from ? 'from ' + from.code : '', state].filter(Boolean).join(', '));
+    return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '', notForSale: !!lot.notForSale, onMenu: !!lot.onMenu };
   }
   function clear(b) {
     const slot = bySlot(b.slot);
@@ -1817,7 +1876,12 @@ const slots = (() => {
       const f = stock.find(s, d);
       if (f.lot) { const at = byLot(f.lot.barcode); return { kind: 'lot', lot: pubLot(f.lot), slot: at ? at.code : '' }; }
       if (f.many) return { kind: 'many', count: f.many.length, code: d };
-      if (d.length <= 17) { const at = pending(s, d) || byLot(d); return { kind: 'lot', lot: { barcode: at ? at.lot.barcode : d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' }; }
+      if (d.length <= 17) {
+        const at = pending(s, d) || byLot(d), bf = await inBatches(d);
+        if (bf.lot) { const there = byLot(bf.lot.barcode) || (at && bf.lot.barcode.endsWith(at.lot.barcode) ? at : null); return { kind: 'lot', lot: pubLot(bf.lot), slot: there ? there.code : '' }; }
+        if (bf.many && !at) return { kind: 'many', count: bf.many.length, code: d };
+        return { kind: 'lot', lot: { barcode: at ? at.lot.barcode : d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' };
+      }
     }
     return { kind: 'unknown', code: clip(raw, 40) };
   }
@@ -1841,6 +1905,74 @@ const slots = (() => {
       slot.lot = null; changed = true; record('out', 'bridge', slot, l, 'count is 0 in Cultivera (none for sale, none waiting to be picked)');
     }
     if (changed) save();
+  }
+
+  // Lots sitting in a slot that clients cannot order: the lot's parent product is not Available on Cultivera's Manage
+  // Menu page, or the lot is not in the Batches list at all (no stock under that barcode). A lot whose product is on the
+  // menu is not listed, whatever its own batch says.
+  async function notForSale() {
+    const s = await stock.get(), all = (await stock.batches()).lots, rows = [];
+    for (const slot of load().slots) {
+      const l = slot.lot; if (!l) continue;
+      const live = s.lots.get(l.barcode);
+      if (live && live.units > 0) continue;
+      let b = all.get(l.barcode);
+      if (!b && l.barcode.length < 17) { const hits = [...all.values()].filter(x => x.barcode.endsWith(l.barcode)); if (hits.length === 1) b = hits[0]; }
+      if (b ? b.onMenu : !!live) continue;                             // its product is on the menu, or an open order holds it
+      rows.push({ slot: slot.code, area: slot.area || '', product: (b && b.product) || l.product, barcode: (b && b.barcode) || l.barcode, inCultivera: !!b, onHand: b ? b.onHand : 0, at: l.at, by: l.by || '' });
+    }
+    return rows;
+  }
+  const REPORT = path.join(DATA_DIR, 'slot-report.json');
+  const reportState = () => { try { return JSON.parse(fs.readFileSync(REPORT, 'utf8')); } catch (e) { return {}; } };
+  const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const shortDay = iso => iso ? new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
+  // The weekly email: every such lot, the ones put away in the last 7 days first.
+  async function report(o) {
+    const rows = await notForSale(), weekAgo = Date.now() - 7 * 86400000;
+    const isNew = r => r.at && new Date(r.at).getTime() >= weekAgo;
+    const groups = [['Put away in the last 7 days, not available for sale', rows.filter(r => r.inCultivera && isNew(r))],
+      ['Put away earlier, still not available for sale', rows.filter(r => r.inCultivera && !isNew(r))],
+      ['In a slot, but Cultivera has no stock under that barcode', rows.filter(r => !r.inCultivera)]].filter(g => g[1].length);
+    const subject = rows.length ? 'Inventory: ' + rows.length + ' lot' + (rows.length === 1 ? '' : 's') + ' in a slot ' + (rows.length === 1 ? 'is' : 'are') + ' not available for sale' : 'Inventory: every lot in a slot is available for sale';
+    const intro = rows.length ? 'These lots are in an inventory slot, but clients cannot order them: the product is not Available on Cultivera\'s Manage Menu page.' : 'Every lot that sits in an inventory slot belongs to a product that is Available on Cultivera\'s Manage Menu page. Nothing to do.';
+    const line = r => '  ' + r.slot.padEnd(7) + r.product + '  |  lot ...' + r.barcode.slice(-6) + (r.inCultivera ? '  |  ' + r.onHand + ' on hand' : '') + '  |  put away ' + shortDay(r.at) + (r.by ? ' by ' + r.by : '');
+    const foot = 'Sent every ' + DAYS[Number(cfg.slotMap.report.day) || 0] + ' by Oleum Orders. The live list is on the Inventory page.';
+    const text = [intro, ''].concat(...groups.map(g => [g[0] + ' (' + g[1].length + '):'].concat(g[1].map(line), ['']))).concat([foot]).join('\n');
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const td = 'padding:6px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top';
+    const html = '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111"><p>' + esc(intro) + '</p>' +
+      groups.map(g => '<p style="font-weight:bold;margin:18px 0 6px">' + esc(g[0]) + ' (' + g[1].length + ')</p><table cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:14px">' +
+        '<tr>' + ['Slot', 'Product', 'Lot', 'On hand', 'Put away', 'By'].map(h => '<th style="' + td + ';border-bottom:2px solid #9ca3af">' + h + '</th>').join('') + '</tr>' +
+        g[1].map(r => '<tr>' + [r.slot, r.product, '...' + r.barcode.slice(-6), r.inCultivera ? r.onHand : '', shortDay(r.at), r.by].map(v => '<td style="' + td + '">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table>').join('') +
+      '<p style="color:#6b7280;margin-top:18px">' + esc(foot) + '</p></div></body></html>';
+    const out = { subject, text, count: rows.length, rows };
+    if (o && o.send) {
+      const r = await notify.send(subject, text, html);
+      out.emailed = r.ok; out.message = r.message;
+      const st = reportState(); st.last = { at: new Date().toISOString(), ok: r.ok, count: rows.length, trigger: o.trigger || 'manual', message: r.message };
+      if (r.ok) st.sentAt = Date.now();
+      try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(REPORT, JSON.stringify(st, null, 1)); } catch (e) {}
+    }
+    return out;
+  }
+  // Timer: once a week at slotMap.report day/hour (later that week if the bridge was not running then). A failed send is tried again an hour later.
+  let reportBusy = false, reportTriedAt = 0;
+  function reportTick() {
+    try {
+      const c = cfg.slotMap.report;
+      if (reportBusy || !c.on || !load().slots.length || !cfg.notify.enabled || !notify.status().configured || Date.now() - reportTriedAt < 3600000) return;
+      const now = new Date(), due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(c.hour) || 0, Number(c.minute) || 0);
+      due.setDate(due.getDate() - ((now.getDay() - (Number(c.day) || 0) + 7) % 7));
+      if (due > now) due.setDate(due.getDate() - 7);
+      if ((reportState().sentAt || 0) >= due.getTime()) return;
+      reportBusy = true; reportTriedAt = Date.now();
+      report({ send: true, trigger: 'schedule' }).catch(e => log('Weekly inventory email: ' + e.message)).finally(() => { reportBusy = false; });
+    } catch (e) { log('Weekly inventory email timer: ' + e.message); }
+  }
+  function reportStatus() {
+    const c = cfg.slotMap.report, st = reportState();
+    return { on: !!c.on, day: DAYS[Number(c.day) || 0], hour: Number(c.hour) || 0, minute: Number(c.minute) || 0, to: cfg.notify.to || '', emailReady: !!(cfg.notify.enabled && notify.status().configured), last: st.last || null };
   }
 
   // Pick lists (when slotMap.use is on): each lot shows the slot it sits in; a lot with no slot shows its product line.
@@ -1898,7 +2030,7 @@ const slots = (() => {
     return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
       rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
   }
-  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook };
+  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -2252,6 +2384,8 @@ const server = http.createServer(async (req, res) => {
       // Slot map: /slots (office) and the gun's Put away screen.
       if (p === '/api/slots' && isGet) return send(res, 200, await slots.view({ refresh: url.searchParams.get('refresh') === '1' }));
       if (p === '/api/slots/list' && isGet) return send(res, 200, slots.list());
+      if (p === '/api/slots/not-for-sale' && isGet) return send(res, 200, { rows: await slots.notForSale(), email: slots.reportStatus() });
+      if (req.method === 'POST' && p === '/api/slots/report') { const b = await readBody(req); const r = await slots.report({ send: b.send === true, trigger: 'manual' }); return send(res, 200, { subject: r.subject, text: r.text, count: r.count, emailed: r.emailed, message: r.message, email: slots.reportStatus() }); }
       if (p === '/api/slots/scan' && isGet) return send(res, 200, await slots.scan(url.searchParams.get('code')));
       if (req.method === 'POST' && p === '/api/slots/put') { const b = await readBody(req); if (b.gun === true) lastEventAt = Date.now(); return send(res, 200, await slots.put(b)); }
       if (req.method === 'POST' && p === '/api/slots/clear') return send(res, 200, slots.clear(await readBody(req)));
@@ -2345,6 +2479,7 @@ server.listen(cfg.port, '::', async () => {
   setTimeout(() => { ccrsCheck.tick(); setInterval(ccrsCheck.tick, 30000); }, 90000);
   // Slot map: every 10 minutes, empty the slots whose lot is gone from stock (count 0).
   setInterval(() => slots.sweep().catch(e => log('Slots: ' + e.message)), 10 * 60000);
+  setTimeout(() => { slots.reportTick(); setInterval(slots.reportTick, 5 * 60000); }, 3 * 60000);   // weekly email: lots in a slot that are not for sale
   // Unattended updates. "idle": check GitHub every 10 minutes and install a pending update once the gun has been idle
   // for updates.idleMinutes. "hour": only during updates.autoHour. "manual": never (reports page only).
   if (cfg.updates.repo) {

@@ -853,7 +853,7 @@ const App = (() => {
   function renderSlots() {
     const l = slotJob.lot, sl = slotJob.slot;
     $('slotLot').innerHTML = !l ? '<span class="slothint">Scan the item label</span>'
-      : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? '' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
+      : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? '' : l.notForSale ? ' · ' + (l.onMenu ? 'none of this lot for sale right now' : 'product not for sale yet') + ' · ' + l.onHand + ' on hand' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
     $('slotSlot').innerHTML = !sl ? '<span class="slothint">Scan the slot label, or type it below</span>'
       : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' : 'empty') + '</div>' +
         (sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
@@ -893,6 +893,7 @@ const App = (() => {
     let text = slotJob.lotSlot ? 'Move ' + name + ' from ' + slotJob.lotSlot + ' to ' + sl.code + '?' : 'Put ' + name + ' in ' + sl.code + '?';
     if (sl.lot) { text += ' ' + sl.code + ' holds ' + sl.lot.product + ' now: that will be taken out.'; slotJob.extra.replace = true; }
     if (l.unknown) { text += ' Cultivera does not list this lot yet.'; slotJob.extra.force = true; }
+    else if (l.notForSale && !l.onMenu) text += ' Clients cannot order this product yet.';
     slotAsk(text, 'Confirm', 'put', true);
   }
   async function slotPut() {

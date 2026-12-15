@@ -160,9 +160,19 @@ on pick lists, so it can be filled in and checked first.
 - **When a slot empties.** When its lot is moved, when someone takes it out by hand, or when its count reaches 0: none for
   sale and none waiting to be picked, on two stock readings at least 20 minutes apart. Nothing is emptied while Cultivera
   cannot be read. There is no "move to overstock below N units" rule.
-- **A lot Cultivera does not list yet** (packaged, not for sale) can still be put away, by its whole barcode or its last
-  digits: the gun asks first, the page asks for the product name. The lot is left alone until Cultivera lists a lot ending
-  in those digits, and then takes its real barcode, name and counts.
+- **A lot that is not for sale yet** is put away like any other: when a lot is not on the for-sale list the bridge looks
+  it up in Cultivera's Inventory > Batches list (`POST /v1/product/get-product-batches/`, read-only) and uses its real
+  barcode and product name. Whether clients can order it is read one level up, from the Manage Menu page
+  (`POST /v1/product/menu`, `Status` 1 = Available): the lot's parent product is Available there or it is not. The
+  batch's own Availability flag is not used. The gun and the page say when clients cannot order the product yet. It is left alone (never emptied by the
+  count-0 rule) until Cultivera has it for sale or on an order.
+- **A lot Cultivera has no stock for at all** can still be put away, by its whole barcode or its last digits: the gun
+  asks first, the page asks for the product name. It takes its real barcode, name and counts once Cultivera lists a lot
+  ending in those digits.
+- **Weekly email.** Every Monday at 7:00 am (config `slotMap.report`: `on`, `day` 0-6 with 1 = Monday, `hour`,
+  `minute`) the bridge emails the lots that sit in a slot whose product is not Available on the Manage Menu page, the ones put
+  away in the last 7 days first, to the address the other bridge emails go to. The same list is on `/inventory` under
+  **In a slot, not available for sale**, with **Email this list now**.
 - **Slots** are added on `/inventory` (`HC 01-36` adds a range). The page has no button to remove a slot. **Slot labels**
   print from the same page, one 2.25 x 3 inch landscape page per label (the slot and a QR code of it): all of an area, or one label.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places

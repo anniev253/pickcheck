@@ -118,6 +118,11 @@
     <div class="tablewrap" id="wbWrap" style="margin-top:10px;display:none;max-height:420px;overflow:auto"><table id="wbTable"></table></div>
   </div>
 
+  <h2>In a slot, not available for sale <span class="pill" id="nfsCount"></span></h2>
+  <div class="muted" id="nfsText" style="margin-bottom:8px">Checking Cultivera…</div>
+  <div class="tablewrap" id="nfsWrap" style="display:none"><table id="nfsTable"></table></div>
+  <div class="row" style="margin-top:8px"><button class="btn secondary" id="nfsSend" style="display:none">Email this list now</button><span class="muted" id="nfsEmail"></span></div>
+
   <div class="muted" style="margin-top:28px"><a href="#" id="stockToggle"></a></div>
 
   <h2>Recent changes</h2>
@@ -159,7 +164,33 @@
   async function load(refresh) {
     try { view = await call('/api/slots' + (refresh ? '?refresh=1' : '')); render(); }
     catch (e) { say(e.message, false); }
+    loadNfs();
   }
+
+  // Lots in a slot that clients cannot order yet (not Available on Cultivera's Manage Menu page), and the weekly email of them.
+  function nfsEmail(m) {
+    const t = (m.hour % 12 || 12) + ':' + String(m.minute).padStart(2, '0') + (m.hour < 12 ? ' am' : ' pm');
+    $('nfsEmail').textContent = !m.on ? 'The weekly email is off.' : !m.emailReady ? 'The weekly email cannot go out: email is not set up on the Admin page.'
+      : 'Emailed every ' + m.day + ' at ' + t + ' to ' + m.to + '.' + (m.last ? ' Last: ' + when(m.last.at) + (m.last.ok ? '' : ' (not sent: ' + m.last.message + ')') + '.' : '');
+    $('nfsSend').style.display = m.emailReady ? '' : 'none';
+  }
+  async function loadNfs() {
+    try {
+      const r = await call('/api/slots/not-for-sale');
+      $('nfsCount').textContent = r.rows.length;
+      $('nfsText').textContent = r.rows.length ? 'These lots sit in a slot, but clients cannot order them: the product is not Available on Cultivera\'s Manage Menu page.' : 'Every lot in a slot belongs to a product that is Available on Cultivera\'s Manage Menu page.';
+      $('nfsWrap').style.display = r.rows.length ? '' : 'none';
+      $('nfsTable').innerHTML = '<tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">On hand</th><th>Put there</th><th></th></tr>' +
+        r.rows.map(x => '<tr><td class="slot">' + esc(x.slot) + '</td><td>' + esc(x.product) + '</td><td>' + bcHtml(x.barcode) + '</td><td class="n">' + (x.inCultivera ? x.onHand : '') + '</td><td class="muted">' + esc(when(x.at)) + ' · ' + esc(x.by) + '</td><td>' + (x.inCultivera ? '' : '<span class="pill warn">no stock under this barcode in Cultivera</span>') + '</td></tr>').join('');
+      nfsEmail(r.email);
+    } catch (e) { $('nfsText').textContent = 'Could not check Cultivera: ' + e.message; }
+  }
+  $('nfsSend').onclick = async () => {
+    const b = $('nfsSend'); b.disabled = true;
+    try { const r = await call('/api/slots/report', { send: true }); say(r.emailed ? 'Emailed: ' + r.subject : 'Not sent: ' + r.message, !!r.emailed); nfsEmail(r.email); }
+    catch (e) { say(e.message, false); }
+    b.disabled = false;
+  };
 
   function render() {
     const v = view, c = v.counts;
@@ -210,7 +241,7 @@
         (rows.length ? rows.map(s => {
           if (!s.lot) return '<tr><td class="slot">' + esc(s.code) + '</td><td class="muted" colspan="5">empty <input type="text" class="mini" placeholder="lot barcode or last digits" style="width:190px;margin-left:10px" data-slot="' + esc(s.code) + '"> <button class="btn small" data-fill="' + esc(s.code) + '">Put</button></td>' +
             '<td></td></tr>';
-          const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">not listed in Cultivera yet</span>') : '';
+          const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">none for sale yet</span>') : '';
           return '<tr><td class="slot">' + esc(s.code) + '</td><td>' + esc(l.product) + flag + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td><td class="muted">' + esc(when(l.at)) + ' · ' + esc(l.by || '') + '</td>' +
             '<td><button class="btn small secondary" data-clear="' + esc(s.code) + '">Empty</button></td></tr>';
         }).join('') : '<tr><td colspan="7" class="empty">Nothing matches.</td></tr>') + '</table></div></details>';
@@ -233,7 +264,7 @@
         if (name === null) return;
         return put(slot, lot, Object.assign({}, extra, { force: true, product: name.trim() }));
       }
-      say(r.same ? r.slot.code + ' already holds that lot.' : r.slot.lot.product + ' is in ' + r.slot.code + (r.movedFrom ? ' (moved from ' + r.movedFrom + ')' : '') + '.', true);
+      say(r.same ? r.slot.code + ' already holds that lot.' : r.slot.lot.product + ' is in ' + r.slot.code + (r.movedFrom ? ' (moved from ' + r.movedFrom + ')' : '') + '.' + (r.notForSale ? (r.onMenu ? ' None of this lot is for sale right now.' : ' Clients cannot order it yet: the product is not Available on Manage Menu in Cultivera.') : ''), true);
       load();
     } catch (e) { say(e.message, false); }
   }
