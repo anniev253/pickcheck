@@ -98,6 +98,10 @@ ITF labels and feeds them into the same checks as the Zebra's scanner. It uses t
 built-in barcode detector when available and otherwise a decoder bundled at
 `bridge\static\zxing.min.js`, so nothing is fetched from third-party sites.
 
+- The **Inventory** screen has a Camera button too, so a phone or tablet with no scanner can put away and move
+  stock: scan the code on the item, then the slot label. The camera closes while the Confirm question is on screen
+  and comes back for the next item; **Done** turns it off. A label still in view after Confirm is not read again
+  until it has left the picture.
 - Camera access only works on a secure address: https://oleumorders.com (or http://localhost).
   On the plain LAN address browsers refuse to open the camera, and the buttons are hidden.
 - The first time, the phone asks to allow the camera; if it was refused, iPhone: Settings > Safari

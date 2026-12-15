@@ -362,6 +362,7 @@
   <div class="toolbar" style="margin:0 0 12px">
     <button class="btn small" onclick="App.goHome()">← Home</button>
     <button class="btn small" onclick="App.openSlots()">Start over</button>
+    <button class="btn small primary cambtn" onclick="App.slotCamera()">📷 Camera</button>
   </div>
   <div class="result" id="slotResult"></div>
   <div class="card" style="margin-bottom:12px"><span class="label">Item</span><div id="slotLot" class="slotbox"></div></div>
@@ -823,13 +824,32 @@ const App = (() => {
   // taken out. Nothing is saved before Confirm. Scans are taken one at a time, in the order made.
   let slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }, slotQueue = [], slotBusy = false;
   const slotPending = () => !!(slotJob.lot || slotJob.slot || slotBusy);
-  function openSlots() {
+  // Camera on this screen (a phone or tablet with no scanner): it stays on from the Camera button until Done. It closes by
+  // itself while a question is on screen, so Confirm can be tapped, and comes back for the next item after the answer.
+  let slotCam = false, slotCamLast = '';
+  const slotCamOn = () => slotCam && Cam.showing('slots');
+  function slotCamera() { slotCam = true; slotCamLast = ''; Cam.open('slots', { text: slotStep() }); }
+  function slotCamBack(text, cls) {
+    if (!slotCam || !$('scr-slots').classList.contains('active') || $('slotAsk').style.display === 'block' || Cam.showing('slots')) return;
+    Cam.open('slots', { text: text || slotStep(), cls: cls || '', ignore: slotCamLast });   // the label just used is ignored until it has left the picture
+  }
+  function slotStep() {
+    const l = slotJob.lot, sl = slotJob.slot;
+    return l && !sl ? (l.product || 'Lot ' + tail(l.barcode)) + '. Now scan the slot label.' : sl && !l ? sl.code + '. Now scan the item that goes in it.' : 'Scan the item label, then the slot label.';
+  }
+  function openSlots(keepCam) {
+    if (keepCam !== true) slotCam = false;
     slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; slotQueue = [];
     show('scr-slots'); document.activeElement && document.activeElement.blur();
     $('slotResult').className = 'result'; renderSlots();
     setTimeout(focusWedge, 50);   // the gun's scanner types into the focused field: without this a scan here goes nowhere
   }
-  function slotSay(good, title, sub) { const r = $('slotResult'); r.className = 'result ' + (good ? 'ok' : 'err'); r.innerHTML = esc(title) + (sub ? '<span class="sub">' + esc(sub) + '</span>' : ''); beep(good); }
+  function slotSay(good, title, sub) {
+    const r = $('slotResult'); r.className = 'result ' + (good ? 'ok' : 'err'); r.innerHTML = esc(title) + (sub ? '<span class="sub">' + esc(sub) + '</span>' : ''); beep(good);
+    slotSaid = { text: title + (sub ? '. ' + sub : ''), cls: good ? 'ok' : 'err' };
+    if (slotCamOn()) Cam.say(slotSaid.text, slotSaid.cls);
+  }
+  let slotSaid = null;
   function renderSlots() {
     const l = slotJob.lot, sl = slotJob.slot;
     $('slotLot').innerHTML = !l ? '<span class="slothint">Scan the item label</span>'
@@ -839,8 +859,10 @@ const App = (() => {
         (sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
     $('slotAsk').style.display = 'none';
     $('slotSub').textContent = l && sl ? 'Check it, then tap Confirm.' : l && !sl ? 'Now scan the slot it goes in.' : sl && !l ? (sl.lot ? 'Scan an item to put in ' + sl.code + ', or take out what is there.' : 'Now scan the item that goes in ' + sl.code + '.') : 'Scan the item label, then the slot label.';
+    if (slotCamOn()) Cam.say(slotStep(), l || sl ? 'ok' : '');
   }
   function slotAsk(text, yes, action, good) {
+    if (Cam.showing('slots')) Cam.close();   // the question is on the page under the camera picture
     const a = $('slotAsk'); a.style.display = 'block';
     a.innerHTML = '<div style="font-weight:700;margin-bottom:12px">' + esc(text) + '</div><div style="display:flex;gap:8px"><button class="btn primary" onclick="App.slotAnswer(\'' + action + '\')">' + esc(yes) + '</button><button class="btn" onclick="App.slotAnswer(\'no\')">Cancel</button></div>';
     a.scrollIntoView({ block: 'center' }); beep(!!good);
@@ -850,7 +872,7 @@ const App = (() => {
     slotBusy = true;
     try {
       while (slotQueue.length) {
-        const text = slotQueue.shift();
+        const text = slotQueue.shift(); slotCamLast = text;
         if ($('slotAsk').style.display === 'block') { slotQueue = []; beep(false); break; }   // a question is on screen: answer it first
         let r;
         try { r = await bridge('/api/slots/scan?code=' + encodeURIComponent(text)); }
@@ -887,7 +909,7 @@ const App = (() => {
   function slotAskEmpty() { const sl = slotJob.slot; if (sl && sl.lot) slotAsk('Take ' + sl.lot.product + ' out of ' + sl.code + '? It will have no slot until it is put somewhere.', 'Take it out', 'empty'); }
   async function slotAnswer(what) {
     $('slotAsk').style.display = 'none';
-    if (what === 'no') { openSlots(); return; }
+    if (what === 'no') { openSlots(true); slotCamBack('Cancelled. Nothing was saved. Scan the item label.'); return; }
     if (what === 'empty') {
       const sl = slotJob.slot; if (!sl) return;
       try { await bridge('/api/slots/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ slot: sl.code, by: state.picker }) }); slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots(); slotSay(true, sl.code + ' is empty', 'The lot has no slot now.'); }
@@ -895,7 +917,9 @@ const App = (() => {
       return;
     }
     if (what !== 'put') slotJob.extra[what] = true;
+    slotSaid = null;
     await slotPut();
+    slotCamBack(slotSaid && slotSaid.text, slotSaid && slotSaid.cls);
   }
   function slotTyped() { const el = $('slotEntry'), v = el.value.trim(); el.value = ''; el.blur(); setTimeout(focusWedge, 50); if (v) slotScan(v); }
 
@@ -1362,6 +1386,7 @@ const App = (() => {
       if (text === lastCode && (!armed || now - lastAt < MIN_GAP_MS)) return;
       lastCode = text; lastAt = now; armed = false;
       if (mode === 'photo') { const d = text.replace(/\D/g, ''); if (d.length >= 4 && d.length <= 7) { found(d, 'QR code read'); } return; }
+      if (mode === 'slots') { status('Checking…'); handleScan(text); return; }   // the Inventory screen writes its own answer here
       handleScan(text);
       const msg = $('lastScan').textContent;
       status(msg, msg.startsWith('✓') ? 'ok' : 'err');
@@ -1459,7 +1484,7 @@ const App = (() => {
       if (paused || ocrBusy) { timer = setTimeout(loop, 250); return; }
       if (!busy && video.readyState >= 2) {
         busy = true;
-        if (!armed && Date.now() - lastSeenAt > REARM_MS) { armed = true; status('Ready for the next unit'); }
+        if (!armed && Date.now() - lastSeenAt > REARM_MS) { armed = true; if (mode !== 'slots') status('Ready for the next unit'); }
         try {
           const cv = grabFrame(tick++ % 3 !== 2);          // two crop passes for every full-frame pass
           if (det) { const codes = await det.detect(cv); if (codes.length) onCode(codes[0].rawValue); }
@@ -1476,7 +1501,7 @@ const App = (() => {
       timer = setTimeout(loop, mode === 'photo' ? 400 : 90);   // photo mode only needs to notice a QR pick list; go easy on the CPU
     }
 
-    async function open(m) {
+    async function open(m, note) {
       mode = m || 'pick'; lastCode = ''; lastAt = 0; lastSeenAt = 0; armed = true; torchOn = false; det = null; zx = null; tick = 0; foundNo = '';
       if (!supported()) { alert('Camera scanning needs a camera and a secure (https) address.'); return; }
       video = $('camVideo');
@@ -1484,6 +1509,7 @@ const App = (() => {
       $('camTorch').style.display = 'none'; $('camFound').classList.remove('show'); paused = false;
       $('camCapture').style.display = mode === 'photo' ? '' : 'none'; $('camDone').textContent = mode === 'photo' ? 'Cancel' : 'Done';
       $('camHint').textContent = mode === 'order' ? 'Line up the order barcode. The order loads automatically.'
+        : mode === 'slots' ? 'Fill the box with the code on the item, then the code on the slot label. Tap Done when finished.'
         : mode === 'photo' ? 'Fit the top of the pick list ("PICK LIST # 15685") inside the box, then tap Read order number. A QR pick list opens by itself.'
         : 'Fill the box with the QR code, 4–6 inches away. Use the zoom slider for small labels. Tap Done when finished.';
       status('Starting camera…');
@@ -1508,8 +1534,9 @@ const App = (() => {
           hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
           zx = new ZXing.MultiFormatReader(); zx.setHints(hints);
         }
+        if (note && note.ignore) { lastCode = String(note.ignore).trim(); lastAt = lastSeenAt = Date.now(); armed = false; }
         running = true;
-        status('Point at the code' + (native ? '' : ' (bundled decoder)'));
+        if (note && note.text) status(note.text, note.cls); else status('Point at the code' + (native ? '' : ' (bundled decoder)'));
         loop();
       } catch (e) {
         const denied = /NotAllowed|Permission|denied/i.test(e.name + ' ' + e.message);
@@ -1548,7 +1575,8 @@ const App = (() => {
       $('camWrap').classList.remove('open');
     }
 
-    return { open, close, toggleTorch, supported, capture, openFound, retake, prewarm };
+    const showing = m => $('camWrap').classList.contains('open') && mode === m;
+    return { open, close, toggleTorch, supported, capture, openFound, retake, prewarm, showing, say: status };
   })();
 
   /* ---------- boot ---------- */
@@ -1567,6 +1595,6 @@ const App = (() => {
 
   return { openSlots, slotTyped, slotAnswer, slotAskEmpty, openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
            currentOrderNo: () => order ? order.orderNo : '',
-           openCamera: Cam.open, closeCamera: Cam.close, toggleTorch: Cam.toggleTorch, capturePhoto: Cam.capture, photoOpen: Cam.openFound, photoRetake: Cam.retake };
+           openCamera: Cam.open, closeCamera: () => { slotCam = false; Cam.close(); }, slotCamera, toggleTorch: Cam.toggleTorch, capturePhoto: Cam.capture, photoOpen: Cam.openFound, photoRetake: Cam.retake };
 })();
 </script>
