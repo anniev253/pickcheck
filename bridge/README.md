@@ -182,6 +182,8 @@ on pick lists, so it can be filled in and checked first.
 - **Sold-out slots.** A slot emptied by the count-0 rule is marked to be checked. The Audit screen lists those slots;
   at the slot the user taps **Slot is empty**, or scans what is still in it (counted as above). The mark goes when the
   slot is confirmed empty, when a lot is put in it, or when its old lot turns up in any slot.
+- **Audit list.** Inventory page, **Email the audit list now** (`POST /api/audit/list {send:true}`): the slots to walk:
+  sold-out slots to check, lots Cultivera shows 0 of that are still in a slot, and lots under 10 units to count.
 - **Audit email.** At 5:00 pm (config `slotMap.audit.hour` / `minute`) on a day the audit found something to fix, one
   email: lots to add back in Cultivera (it shows 0 units) with whole barcode, product, units counted, slot, who and
   when; barcodes Cultivera has never listed; and counts that differ from Cultivera. Nothing to fix = no email. Kept in

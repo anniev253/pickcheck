@@ -2065,6 +2065,41 @@ const slots = (() => {
     auditRecord({ by: who(b.by), slot: slot.code, lot: was ? { barcode: was.barcode, product: was.product } : null, kind: 'empty' });
     return { ok: true, slot: pubSlot(slot, stock.peek()) };
   }
+  // The list to walk: sold-out slots to confirm empty, lots Cultivera shows 0 of that are still in a slot, and lots
+  // under the count threshold. Emailed on request (Inventory page: "Email the audit list now").
+  async function auditList(o) {
+    seedChecks();
+    const s = await stock.get(), under = countUnder();
+    let all = new Map(); try { all = (await stock.batches()).lots; } catch (e) {}
+    const byCode = (a, b) => a.slot.localeCompare(b.slot, 'en', { numeric: true });
+    const checks = data.slots.filter(x => x.check && !x.lot).map(x => ({ slot: x.code, product: x.check.product, barcode: x.check.barcode, note: 'sold out ' + shortDay(x.check.at) })).sort(byCode);
+    const zero = [], low = [];
+    for (const slot of data.slots) {
+      const l = slot.lot; if (!l) continue;
+      const live = s.lots.get(l.barcode), b = all.get(l.barcode);
+      const row = { slot: slot.code, product: (b && b.product) || (live && live.product) || l.product, barcode: l.barcode };
+      if (live && stock.inStock(live)) { const n = num(live.units) + num(live.toPick); if (n < under) low.push(Object.assign(row, { note: String(n) })); }
+      else if (b && b.onHand > 0) { if (b.onHand < under) low.push(Object.assign(row, { note: b.onHand + ' (not for sale)' })); }
+      else zero.push(Object.assign(row, { note: l.counted ? l.counted.units + ' counted by ' + l.counted.by + ' ' + shortDay(l.counted.at) : '' }));
+    }
+    zero.sort(byCode); low.sort(byCode);
+    const groups = [['Sold out: check these slots are empty', 'Cultivera shows 0 units, so the Inventory page emptied the slot. At the slot: tap Slot is empty, or scan and count what is still there.', checks, 'Sold out'],
+      ['Cultivera shows 0 units, still in a slot', 'Nothing for sale and nothing waiting to be picked. Check the slot: if units are there, scan the item and count them.', zero, 'Note'],
+      ['Fewer than ' + under + ' units: count these', 'The gun asks for a count when these are scanned. "Cultivera shows" is units for sale plus units waiting to be picked.', low, 'Cultivera shows']].filter(g => g[2].length);
+    const total = checks.length + zero.length + low.length;
+    const subject = 'Inventory audit: ' + total + ' slot' + (total === 1 ? '' : 's') + ' to check';
+    const intro = total ? 'Slots to check on the gun (Home, Audit).' : 'Nothing to check right now: no sold-out slots, and no lot in a slot under ' + under + ' units.';
+    const text = [intro, ''].concat(...groups.map(g => [g[0] + ' (' + g[2].length + ')', g[1]].concat(g[2].map(r => '  ' + r.slot + '  |  ' + r.product + '  |  ...' + r.barcode.slice(-6) + (r.note ? '  |  ' + r.note : '')), ['']))).join('\n');
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const td = 'padding:6px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top';
+    const html = '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111"><p>' + esc(intro) + '</p>' +
+      groups.map(g => '<p style="font-weight:bold;margin:18px 0 2px">' + esc(g[0]) + ' (' + g[2].length + ')</p><p style="color:#6b7280;margin:0 0 6px">' + esc(g[1]) + '</p><table cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:14px">' +
+        '<tr>' + ['Slot', 'Product', 'Barcode ends', g[3]].map(h => '<th style="' + td + ';border-bottom:2px solid #9ca3af">' + esc(h) + '</th>').join('') + '</tr>' +
+        g[2].map(r => '<tr>' + [r.slot, r.product, r.barcode.slice(-6), g[3] === 'Sold out' ? r.note.replace('sold out ', '') : r.note].map(v => '<td style="' + td + '">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table>').join('') + '</div></body></html>';
+    const out = { subject, text, total, checks: checks.length, zero: zero.length, low: low.length };
+    if (o && o.send) { const r = await notify.send(subject, text, html); out.emailed = r.ok; out.message = r.message; log('Audit list emailed: ' + (r.ok ? total + ' slots' : 'not sent, ' + r.message)); }
+    return out;
+  }
   // The email: what the audit found since the last one. Only sent when there is something to fix.
   async function auditReport(o) {
     const st = auditState(), rows = auditRows().filter(r => !st.through || r.at > st.through);
@@ -2170,7 +2205,7 @@ const slots = (() => {
     return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
       rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
   }
-  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick };
+  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick, auditList };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -2526,6 +2561,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/slots/list' && isGet) return send(res, 200, slots.list());
       if (p === '/api/audit' && isGet) return send(res, 200, slots.auditView());
       if (req.method === 'POST' && p === '/api/audit/empty') { lastEventAt = Date.now(); return send(res, 200, slots.auditEmpty(await readBody(req))); }
+      if (req.method === 'POST' && p === '/api/audit/list') { const b = await readBody(req); return send(res, 200, await slots.auditList({ send: b.send === true })); }
       if (req.method === 'POST' && p === '/api/audit/report') { const b = await readBody(req); const r = await slots.auditReport({ send: b.send === true }); return send(res, 200, { subject: r.subject, text: r.text, fix: r.fix, rows: r.rows, emailed: r.emailed, message: r.message }); }
       if (p === '/api/slots/not-for-sale' && isGet) return send(res, 200, { rows: await slots.notForSale(), email: slots.reportStatus() });
       if (req.method === 'POST' && p === '/api/slots/report') { const b = await readBody(req); const r = await slots.report({ send: b.send === true, trigger: 'manual' }); return send(res, 200, { subject: r.subject, text: r.text, count: r.count, emailed: r.emailed, message: r.message, email: slots.reportStatus() }); }

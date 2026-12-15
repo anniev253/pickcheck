@@ -123,6 +123,10 @@
   <div class="tablewrap" id="nfsWrap" style="display:none"><table id="nfsTable"></table></div>
   <div class="row" style="margin-top:8px"><button class="btn secondary" id="nfsSend" style="display:none">Email this list now</button><span class="muted" id="nfsEmail"></span></div>
 
+  <h2>Audit</h2>
+  <div class="muted" style="margin-bottom:8px">The audit is done on the gun (Home, Audit). This emails the list to walk: sold-out slots to check are empty, lots Cultivera shows 0 of that are still in a slot, and lots under 10 units to count.</div>
+  <div class="row"><button class="btn secondary" id="auditSend">Email the audit list now</button></div>
+
   <div class="muted" style="margin-top:28px"><a href="#" id="stockToggle"></a></div>
 
   <h2>Recent changes</h2>
@@ -185,6 +189,12 @@
       nfsEmail(r.email);
     } catch (e) { $('nfsText').textContent = 'Could not check Cultivera: ' + e.message; }
   }
+  $('auditSend').onclick = async () => {
+    const b = $('auditSend'); b.disabled = true;
+    try { const r = await call('/api/audit/list', { send: true }); say(r.emailed ? 'Emailed: ' + r.subject : 'Not sent: ' + r.message, !!r.emailed); }
+    catch (e) { say(e.message, false); }
+    b.disabled = false;
+  };
   $('nfsSend').onclick = async () => {
     const b = $('nfsSend'); b.disabled = true;
     try { const r = await call('/api/slots/report', { send: true }); say(r.emailed ? 'Emailed: ' + r.subject : 'Not sent: ' + r.message, !!r.emailed); nfsEmail(r.email); }
