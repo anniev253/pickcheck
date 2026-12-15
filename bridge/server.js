@@ -64,6 +64,8 @@ function loadConfig() {
   out.slotMap = Object.assign({ use: false, autoClear: true }, c.slotMap || {});
   // report = the weekly email of lots in a slot that clients cannot order (day 1 = Monday, bridge PC time).
   out.slotMap.report = Object.assign({ on: true, day: 1, hour: 7, minute: 0 }, out.slotMap.report || {});
+  // audit = when the day's audit findings are emailed (bridge PC time), and under how many units a lot has to be counted.
+  out.slotMap.audit = Object.assign({ hour: 17, minute: 0, countUnder: 10 }, out.slotMap.audit || {});
   return out;
 }
 function saveConfigPatch(patch) {
@@ -1719,6 +1721,16 @@ const stock = (() => {
     for (const b of (r && r.Data) || []) { const l = batchLot(b, onMenu); if (!l.barcode || !l.barcode.endsWith(d) || seen.has(l.barcode)) continue; seen.add(l.barcode); hits.push(l); }
     return hits.length === 1 ? { lot: hits[0] } : hits.length ? { many: hits } : { none: true };
   }
+  // A lot Cultivera has no stock for at all: its barcode and product name, from the depleted batches list
+  // (POST /v1/product/get-depleted-product-batches/, read-only). Not found there = Cultivera has never had that barcode.
+  async function depleted(code) {
+    const d = String(code || '').replace(/\D/g, '');
+    if (d.length < 4 || d.length > 17) return null;
+    const r = await post('/v1/product/get-depleted-product-batches/', { Page: { take: 200, skip: 0, page: 1, pageSize: 200, sort: [{ field: 'BatchDate', dir: 'desc' }] }, FilterKey: '', Status: 0, Barcode: d, FilterStatus: null, Rooms: [], ShowWithoutStock: false, Locations: [] });
+    const hits = new Map();
+    for (const b of (r && r.Data) || []) { const bc = String(b.Barcode || '').replace(/\D/g, ''); if (bc && bc.endsWith(d)) hits.set(bc, { barcode: bc, product: b.ProductName || b.Name || '', line: b.SubProductLine || b.ProductLine || '' }); }
+    return hits.size === 1 ? [...hits.values()][0] : null;
+  }
   // The whole Batches list, by barcode (about 3 seconds; kept 10 minutes).
   let batchSnap = null;
   async function batches(maxAge) {
@@ -1732,7 +1744,7 @@ const stock = (() => {
     }
     return (batchSnap = { at: Date.now(), lots });
   }
-  return { get, find, inStock, batch, batches, error: () => lastError, peek: () => snap };
+  return { get, find, inStock, batch, batches, depleted, error: () => lastError, peek: () => snap };
 })();
 
 const slots = (() => {
@@ -1766,12 +1778,18 @@ const slots = (() => {
   function recent(n) {
     try { return fs.readFileSync(LOG, 'utf8').trim().split('\n').slice(-n).reverse().map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { return []; }
   }
+  // Audit: what should be on the shelf for a lot (for sale plus waiting to be picked; all of it when it is not for sale
+  // yet; nothing when Cultivera has no stock for it). A lot with fewer than slotMap.audit.countUnder has to be counted.
+  const countUnder = () => Number((cfg.slotMap.audit || {}).countUnder) || 10;
+  const shelf = l => l.unknown ? 0 : l.notForSale ? num(l.onHand) : num(l.units) + num(l.toPick);
+  const needCount = l => !!l.unknown || shelf(l) < (countUnder());
   const pubLot = l => ({ barcode: l.barcode, product: l.product, line: l.line || '', units: l.units || 0, onOrders: l.onOrders || 0, toPick: l.toPick || 0, unknown: !!l.unknown,
-    notForSale: !!l.notForSale, onMenu: !!l.onMenu, onHand: l.onHand || 0 });
+    notForSale: !!l.notForSale, onMenu: !!l.onMenu, onHand: l.onHand || 0, noStock: !!l.unknown, zero: !!l.zero, needCount: needCount(l) });
+  async function inDepleted(d) { try { return await stock.depleted(d); } catch (e) { log('Depleted lookup: ' + e.message); return null; } }
   // A lot that is not on the for-sale list: is it in Cultivera's Batches? When Batches cannot be read the answer is "not found".
   async function inBatches(d) { try { return await stock.batch(d); } catch (e) { log('Batches lookup: ' + e.message); return { none: true }; } }
   function pubSlot(slot, s) {
-    if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null };
+    if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null, check: slot.check || null };
     const live = s ? s.lots.get(slot.lot.barcode) : null;
     return { code: slot.code, area: slot.area || '', lot: { barcode: slot.lot.barcode, product: (live && live.product) || slot.lot.product, line: (live && live.line) || slot.lot.line || '', at: slot.lot.at, by: slot.lot.by, how: slot.lot.how || '',
       units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen } };
@@ -1780,7 +1798,7 @@ const slots = (() => {
   // Put a lot in a slot. The lot leaves whatever slot it was in. A slot that holds another lot is not overwritten unless
   // replace is set (the gun asks first). force: a lot Cultivera does not list yet (packaged, not yet for sale).
   async function put(b) {
-    const by = who(b.by), slot = bySlot(b.slot);
+    const by = who(b.by), slot = bySlot(b.slot), audit = b.audit === true;
     if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '". Slots are added on the Inventory page.');
     const d = String(b.lot || '').replace(/\D/g, '');
     let s = await stock.get(), f = stock.find(s, b.lot);
@@ -1801,18 +1819,45 @@ const slots = (() => {
         lot = bf.lot;
       }
       else if (held) { if (d.length > held.lot.barcode.length) { held.lot.barcode = d; save(); } lot = { barcode: held.lot.barcode, product: held.lot.product, line: held.lot.line || '', units: 0, onOrders: 0, toPick: 0, unknown: true }; }
-      else if (b.force === true) lot = { barcode: d, product: clip(b.product, 120) || 'Lot not listed in Cultivera yet', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true };
+      else if (b.force === true || audit) {
+        // Cultivera has no stock for it. An audit needs the whole barcode (the units are added back in Cultivera by it).
+        if (audit && d.length < 17) throw httpError(400, 'Scan the label: a lot Cultivera has no stock for needs its whole barcode.');
+        const dep = await inDepleted(d);
+        lot = { barcode: dep ? dep.barcode : d, product: clip(b.product, 120) || (dep ? dep.product : '') || 'Lot not listed in Cultivera yet', line: dep ? dep.line : '', units: 0, onOrders: 0, toPick: 0, unknown: true, zero: !!dep };
+      }
       else return { ok: false, notListed: true, lot: { barcode: d }, slot: pubSlot(slot, s) };
     }
-    if (slot.lot && slot.lot.barcode === lot.barcode) return { ok: true, same: true, slot: pubSlot(slot, s) };
+    // Audit: a lot Cultivera has no stock for, or fewer than 10 of, is counted before anything is saved.
+    let counted = null;
+    if (audit) {
+      if (lot.unknown && lot.zero == null && lot.barcode.length >= 17) { const dep = await inDepleted(lot.barcode); lot.zero = !!dep; if (dep && dep.product && /not listed in Cultivera/.test(lot.product)) lot.product = dep.product; }
+      if (b.counted != null && b.counted !== '') { counted = Number(b.counted); if (!Number.isInteger(counted) || counted < 0 || counted > 99999) throw httpError(400, 'Type the count as a whole number.'); }
+      if (needCount(lot) && counted == null) return { ok: false, needCount: true, lot: pubLot(lot), slot: pubSlot(slot, s) };
+      if (counted === 0) {
+        if (lot.unknown) throw httpError(400, 'The count is 0: there is nothing to put away.');
+        auditRecord({ by, slot: slot.code, lot, kind: 'count', counted: 0, expected: shelf(lot) });
+        return { ok: true, countedZero: true, slot: pubSlot(slot, s) };
+      }
+    }
+    const noted = from => { if (audit) auditRecord({ by, slot: slot.code, lot, kind: lot.unknown ? (lot.zero ? 'zero' : 'never') : counted != null ? 'count' : 'ok', counted, expected: shelf(lot), from: from || '' }); };
+    const found = () => { let n = 0; for (const x of load().slots) if (x.check && (x === slot || x.check.barcode === lot.barcode)) { delete x.check; n++; } return n; };   // the slot is in use again, or the sold-out lot turned up
+    if (slot.lot && slot.lot.barcode === lot.barcode) {
+      if (counted != null) slot.lot.counted = { units: counted, at: new Date().toISOString(), by };
+      if (found() + (counted != null ? 1 : 0)) save();
+      noted();
+      return { ok: true, same: true, counted, slot: pubSlot(slot, s) };
+    }
     if (slot.lot && b.replace !== true) return { ok: false, occupied: true, slot: pubSlot(slot, s), lot: pubLot(lot) };
     const from = byLot(lot.barcode), old = slot.lot;
     if (old) record('out', by, slot, old, 'replaced by ' + lot.product);
     if (from) from.lot = null;
     const state = lot.unknown ? 'not listed in Cultivera yet' : lot.notForSale ? (lot.onMenu ? 'none of this lot for sale right now' : 'product not available for sale yet') : '';
-    slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: clip(b.how, 20) || 'scan', seen: !(lot.unknown || lot.notForSale) };
-    save(); record(from ? 'move' : 'put', by, slot, slot.lot, [from ? 'from ' + from.code : '', state].filter(Boolean).join(', '));
-    return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '', notForSale: !!lot.notForSale, onMenu: !!lot.onMenu };
+    slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: audit ? 'audit' : clip(b.how, 20) || 'scan', seen: !(lot.unknown || lot.notForSale) };
+    if (counted != null) slot.lot.counted = { units: counted, at: slot.lot.at, by };
+    found();
+    save(); record(from ? 'move' : 'put', by, slot, slot.lot, [from ? 'from ' + from.code : '', state, counted != null ? counted + ' counted' : ''].filter(Boolean).join(', '));
+    noted(from ? from.code : '');
+    return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '', notForSale: !!lot.notForSale, onMenu: !!lot.onMenu, counted };
   }
   function clear(b) {
     const slot = bySlot(b.slot);
@@ -1880,7 +1925,8 @@ const slots = (() => {
         const at = pending(s, d) || byLot(d), bf = await inBatches(d);
         if (bf.lot) { const there = byLot(bf.lot.barcode) || (at && bf.lot.barcode.endsWith(at.lot.barcode) ? at : null); return { kind: 'lot', lot: pubLot(bf.lot), slot: there ? there.code : '' }; }
         if (bf.many && !at) return { kind: 'many', count: bf.many.length, code: d };
-        return { kind: 'lot', lot: { barcode: at ? at.lot.barcode : d, product: at ? at.lot.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true }, slot: at ? at.code : '' };
+        const dep = at ? null : await inDepleted(d);                    // Cultivera has 0 units of it: it still knows the name
+        return { kind: 'lot', lot: pubLot({ barcode: at ? at.lot.barcode : dep ? dep.barcode : d, product: at ? at.lot.product : dep ? dep.product : '', line: '', units: 0, onOrders: 0, toPick: 0, unknown: true, zero: !!dep }), slot: at ? at.code : '' };
       }
     }
     return { kind: 'unknown', code: clip(raw, 40) };
@@ -1902,7 +1948,8 @@ const slots = (() => {
       if (stock.inStock(live) || !l.seen) { if (l.goneAt) { delete l.goneAt; changed = true; } continue; }
       if (!l.goneAt) { l.goneAt = s.at; changed = true; continue; }
       if (s.at - l.goneAt < 20 * 60000) continue;
-      slot.lot = null; changed = true; record('out', 'bridge', slot, l, 'count is 0 in Cultivera (none for sale, none waiting to be picked)');
+      slot.lot = null; slot.check = { barcode: l.barcode, product: l.product, at: new Date().toISOString() }; changed = true;
+      record('out', 'bridge', slot, l, 'count is 0 in Cultivera (none for sale, none waiting to be picked)');
     }
     if (changed) save();
   }
@@ -1920,7 +1967,7 @@ const slots = (() => {
       let b = all.get(l.barcode);
       if (!b && l.barcode.length < 17) { const hits = [...all.values()].filter(x => x.barcode.endsWith(l.barcode)); if (hits.length === 1) b = hits[0]; }
       if (b ? (b.onMenu || !(b.free > 0)) : !!live) continue;          // its product is on the menu, or orders hold all of it
-      rows.push({ slot: slot.code, area: slot.area || '', product: (b && b.product) || l.product, barcode: (b && b.barcode) || l.barcode, inCultivera: !!b, onHand: b ? b.onHand : 0, at: l.at, by: l.by || '' });
+      rows.push({ slot: slot.code, area: slot.area || '', product: (b && b.product) || l.product, barcode: (b && b.barcode) || l.barcode, inCultivera: !!b, onHand: b ? b.onHand : 0, counted: l.counted ? l.counted.units : null, at: l.at, by: l.by || '' });
     }
     return rows;
   }
@@ -1937,7 +1984,7 @@ const slots = (() => {
       ['In a slot, but Cultivera has no stock under that barcode', rows.filter(r => !r.inCultivera)]].filter(g => g[1].length);
     const subject = rows.length ? 'Inventory: ' + rows.length + ' lot' + (rows.length === 1 ? '' : 's') + ' in a slot ' + (rows.length === 1 ? 'is' : 'are') + ' not available for sale' : 'Inventory: every lot in a slot is available for sale';
     const intro = rows.length ? 'These lots are in an inventory slot, but clients cannot order them: the product is not Available on Cultivera\'s Manage Menu page.' : 'Every lot that sits in an inventory slot belongs to a product that is Available on Cultivera\'s Manage Menu page. Nothing to do.';
-    const line = r => '  ' + r.slot.padEnd(7) + r.product + '  |  lot ...' + r.barcode.slice(-6) + (r.inCultivera ? '  |  ' + r.onHand + ' on hand' : '') + '  |  put away ' + shortDay(r.at) + (r.by ? ' by ' + r.by : '');
+    const line = r => '  ' + r.slot.padEnd(7) + r.product + '  |  lot ...' + r.barcode.slice(-6) + (r.inCultivera ? '  |  ' + r.onHand + ' on hand' : r.counted != null ? '  |  ' + r.counted + ' counted' : '') + '  |  put away ' + shortDay(r.at) + (r.by ? ' by ' + r.by : '');
     const foot = 'Sent every ' + DAYS[Number(cfg.slotMap.report.day) || 0] + ' by Oleum Orders. The live list is on the Inventory page.';
     const text = [intro, ''].concat(...groups.map(g => [g[0] + ' (' + g[1].length + '):'].concat(g[1].map(line), ['']))).concat([foot]).join('\n');
     const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -1945,7 +1992,7 @@ const slots = (() => {
     const html = '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111"><p>' + esc(intro) + '</p>' +
       groups.map(g => '<p style="font-weight:bold;margin:18px 0 6px">' + esc(g[0]) + ' (' + g[1].length + ')</p><table cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:14px">' +
         '<tr>' + ['Slot', 'Product', 'Lot', 'On hand', 'Put away', 'By'].map(h => '<th style="' + td + ';border-bottom:2px solid #9ca3af">' + h + '</th>').join('') + '</tr>' +
-        g[1].map(r => '<tr>' + [r.slot, r.product, '...' + r.barcode.slice(-6), r.inCultivera ? r.onHand : '', shortDay(r.at), r.by].map(v => '<td style="' + td + '">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table>').join('') +
+        g[1].map(r => '<tr>' + [r.slot, r.product, '...' + r.barcode.slice(-6), r.inCultivera ? r.onHand : r.counted != null ? r.counted + ' counted' : '', shortDay(r.at), r.by].map(v => '<td style="' + td + '">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table>').join('') +
       '<p style="color:#6b7280;margin-top:18px">' + esc(foot) + '</p></div></body></html>';
     const out = { subject, text, count: rows.length, rows };
     if (o && o.send) {
@@ -1974,6 +2021,98 @@ const slots = (() => {
   function reportStatus() {
     const c = cfg.slotMap.report, st = reportState();
     return { on: !!c.on, day: DAYS[Number(c.day) || 0], hour: Number(c.hour) || 0, minute: Number(c.minute) || 0, to: cfg.notify.to || '', emailReady: !!(cfg.notify.enabled && notify.status().configured), last: st.last || null };
+  }
+
+  // ---- audit (the gun's Audit screen) ----
+  // The user scans a slot and the item in it. A lot Cultivera has no stock for, or fewer than 10 of, is counted. A slot that
+  // emptied because its lot sold out carries "check": the next audit is sent there to confirm it is empty (or to count
+  // what is still in it). What was found is kept in data/audit-log.jsonl and emailed at slotMap.audit hour:minute.
+  const AUDIT = path.join(DATA_DIR, 'audit-log.jsonl'), AUDIT_STATE = path.join(DATA_DIR, 'audit-report.json');
+  function auditRecord(e) {
+    const row = { at: new Date().toISOString(), by: e.by, slot: e.slot, barcode: e.lot ? e.lot.barcode : '', product: e.lot ? e.lot.product : (e.product || ''), kind: e.kind, counted: e.counted == null ? null : e.counted, expected: e.expected == null ? null : e.expected, from: e.from || '' };
+    try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.appendFileSync(AUDIT, JSON.stringify(row) + '\n'); } catch (err) {}
+    log('Audit: ' + row.kind + ' ' + row.slot + (row.product ? ' ' + row.product : '') + (row.counted != null ? ', ' + row.counted + ' counted' : '') + ' by ' + row.by);
+    return row;
+  }
+  const auditRows = () => { try { return fs.readFileSync(AUDIT, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { return []; } };
+  const auditState = () => { try { return JSON.parse(fs.readFileSync(AUDIT_STATE, 'utf8')); } catch (e) { return {}; } };
+  // Slots that emptied because their lot sold out before this was kept: read once from the change log.
+  function seedChecks() {
+    if (load().checksSeeded) return;
+    const last = new Map();
+    try { for (const line of fs.readFileSync(LOG, 'utf8').trim().split('\n')) { try { const x = JSON.parse(line); if (x.slot) last.set(keyOf(x.slot), x); } catch (e) {} } } catch (e) {}
+    for (const slot of data.slots) {
+      const x = last.get(keyOf(slot.code));
+      if (!slot.lot && !slot.check && x && x.what === 'out' && x.by === 'bridge' && /count is 0/.test(x.detail || '') && x.lot) slot.check = { barcode: x.lot, product: x.product || '', at: x.at };
+    }
+    data.checksSeeded = true; save();
+  }
+  const distinct = rows => new Set(rows.map(r => r.barcode)).size;   // a lot audited twice in a day is one lot
+  function auditView() {
+    seedChecks();
+    const today = localDay(Date.now()), rows = auditRows().filter(r => localDay(new Date(r.at).getTime()) === today);
+    const checks = data.slots.filter(s => s.check && !s.lot).map(s => ({ slot: s.code, area: s.area || '', product: s.check.product, barcode: s.check.barcode, at: s.check.at }))
+      .sort((a, b) => a.slot.localeCompare(b.slot, 'en', { numeric: true }));
+    return { checks, countUnder: countUnder(),
+      today: { lots: distinct(rows.filter(r => r.kind !== 'empty')), counted: distinct(rows.filter(r => r.counted != null)), noStock: distinct(rows.filter(r => r.kind === 'zero' || r.kind === 'never')), empty: rows.filter(r => r.kind === 'empty').length } };
+  }
+  // The user looked: the slot is empty.
+  function auditEmpty(b) {
+    const slot = bySlot(b.slot);
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '".');
+    if (slot.lot) throw httpError(409, 'The Inventory page has ' + slot.lot.product + ' in ' + slot.code + '. If the slot is empty, take that lot out first.');
+    const was = slot.check; delete slot.check; if (was) save();
+    auditRecord({ by: who(b.by), slot: slot.code, lot: was ? { barcode: was.barcode, product: was.product } : null, kind: 'empty' });
+    return { ok: true, slot: pubSlot(slot, stock.peek()) };
+  }
+  // The email: what the audit found since the last one. Only sent when there is something to fix.
+  async function auditReport(o) {
+    const st = auditState(), rows = auditRows().filter(r => !st.through || r.at > st.through);
+    const latest = new Map(); for (const r of rows) if (r.kind !== 'empty') latest.set(r.barcode, r);          // a lot audited twice: the last word counts
+    const lots = [...latest.values()], zero = lots.filter(r => r.kind === 'zero'), never = lots.filter(r => r.kind === 'never'), diff = lots.filter(r => r.kind === 'count' && r.counted !== r.expected);
+    const fine = lots.length - zero.length - never.length - diff.length, empty = rows.filter(r => r.kind === 'empty').length;
+    const time = iso => new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const units = n => n + ' unit' + (n === 1 ? '' : 's');
+    const groups = [['Add back to inventory in Cultivera (it shows 0 units of these lots)', zero, r => units(r.counted) + ' counted'],
+      ['Barcode Cultivera has never listed: check the label before adding it', never, r => units(r.counted) + ' counted'],
+      ['Counted, and different from Cultivera', diff, r => 'counted ' + r.counted + ', Cultivera shows ' + r.expected]].filter(g => g[1].length);
+    const fix = zero.length + never.length + diff.length;
+    const subject = 'Inventory audit: ' + [zero.length + never.length ? (zero.length + never.length) + ' lot' + (zero.length + never.length === 1 ? '' : 's') + ' to add back to Cultivera' : '', diff.length ? diff.length + ' count' + (diff.length === 1 ? '' : 's') + ' that differ' + (diff.length === 1 ? 's' : '') : ''].filter(Boolean).join(', ');
+    const also = 'Also checked: ' + fine + ' lot' + (fine === 1 ? '' : 's') + ' with nothing to fix, ' + empty + ' sold-out slot' + (empty === 1 ? '' : 's') + ' confirmed empty.';
+    const note = diff.length ? '"Cultivera shows" is units for sale plus units waiting to be picked for open orders.' : '';
+    const text = ['Found during the inventory audit.', ''].concat(...groups.map(g => [g[0] + ' (' + g[1].length + '):'].concat(g[1].map(r => '  ' + r.barcode + '  ' + r.product + '  |  ' + g[2](r) + '  |  slot ' + r.slot + '  |  ' + r.by + ', ' + time(r.at)), ['']))).concat([also, note].filter(Boolean)).join('\n');
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const td = 'padding:6px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top';
+    const html = '<!doctype html><html><body><div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#111111"><p>Found during the inventory audit.</p>' +
+      groups.map(g => '<p style="font-weight:bold;margin:18px 0 6px">' + esc(g[0]) + ' (' + g[1].length + ')</p><table cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:14px">' +
+        '<tr>' + ['Barcode', 'Product', 'Units', 'Slot', 'By', 'When'].map(h => '<th style="' + td + ';border-bottom:2px solid #9ca3af">' + h + '</th>').join('') + '</tr>' +
+        g[1].map(r => '<tr>' + [r.barcode, r.product, g[2](r), r.slot, r.by, time(r.at)].map(v => '<td style="' + td + '">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table>').join('') +
+      '<p style="margin-top:18px">' + esc(also) + '</p>' + (note ? '<p style="color:#6b7280">' + esc(note) + '</p>' : '') + '</div></body></html>';
+    const out = { subject, text, fix, rows: rows.length };
+    if (o && o.send && rows.length) {
+      const through = rows[rows.length - 1].at;
+      if (!fix) { st.through = through; st.last = { at: new Date().toISOString(), ok: true, fix: 0, message: 'nothing to fix: no email' }; }
+      else { const r = await notify.send(subject, text, html); out.emailed = r.ok; out.message = r.message; st.last = { at: new Date().toISOString(), ok: r.ok, fix, message: r.message }; if (r.ok) st.through = through; }
+      try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(AUDIT_STATE, JSON.stringify(st, null, 1)); } catch (e) {}
+    }
+    return out;
+  }
+  // Timer: at slotMap.audit hour:minute on a day something was audited (the next morning if the bridge was off then).
+  let auditBusy = false, auditTriedAt = 0;
+  function auditTick() {
+    try {
+      const c = cfg.slotMap.audit || { hour: 17, minute: 0 };
+      if (auditBusy || !cfg.notify.enabled || !notify.status().configured || Date.now() - auditTriedAt < 3600000) return;
+      const now = new Date(), due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(c.hour) || 0, Number(c.minute) || 0);
+      if (due > now) due.setDate(due.getDate() - 1);
+      const st = auditState();
+      if (st.ranAt >= due.getTime()) return;
+      const rows = auditRows().filter(r => !st.through || r.at > st.through);
+      if (!rows.length) return;
+      auditBusy = true; auditTriedAt = Date.now();
+      auditReport({ send: true }).then(r => { if (r.emailed !== false) { const s2 = auditState(); s2.ranAt = Date.now(); fs.writeFileSync(AUDIT_STATE, JSON.stringify(s2, null, 1)); } })
+        .catch(e => log('Audit email: ' + e.message)).finally(() => { auditBusy = false; });
+    } catch (e) { log('Audit email timer: ' + e.message); }
   }
 
   // Pick lists (when slotMap.use is on): each lot shows the slot it sits in; a lot with no slot shows its product line.
@@ -2031,7 +2170,7 @@ const slots = (() => {
     return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
       rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
   }
-  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus };
+  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -2385,6 +2524,9 @@ const server = http.createServer(async (req, res) => {
       // Slot map: /slots (office) and the gun's Put away screen.
       if (p === '/api/slots' && isGet) return send(res, 200, await slots.view({ refresh: url.searchParams.get('refresh') === '1' }));
       if (p === '/api/slots/list' && isGet) return send(res, 200, slots.list());
+      if (p === '/api/audit' && isGet) return send(res, 200, slots.auditView());
+      if (req.method === 'POST' && p === '/api/audit/empty') { lastEventAt = Date.now(); return send(res, 200, slots.auditEmpty(await readBody(req))); }
+      if (req.method === 'POST' && p === '/api/audit/report') { const b = await readBody(req); const r = await slots.auditReport({ send: b.send === true }); return send(res, 200, { subject: r.subject, text: r.text, fix: r.fix, rows: r.rows, emailed: r.emailed, message: r.message }); }
       if (p === '/api/slots/not-for-sale' && isGet) return send(res, 200, { rows: await slots.notForSale(), email: slots.reportStatus() });
       if (req.method === 'POST' && p === '/api/slots/report') { const b = await readBody(req); const r = await slots.report({ send: b.send === true, trigger: 'manual' }); return send(res, 200, { subject: r.subject, text: r.text, count: r.count, emailed: r.emailed, message: r.message, email: slots.reportStatus() }); }
       if (p === '/api/slots/scan' && isGet) return send(res, 200, await slots.scan(url.searchParams.get('code')));
@@ -2481,6 +2623,7 @@ server.listen(cfg.port, '::', async () => {
   // Slot map: every 10 minutes, empty the slots whose lot is gone from stock (count 0).
   setInterval(() => slots.sweep().catch(e => log('Slots: ' + e.message)), 10 * 60000);
   setTimeout(() => { slots.reportTick(); setInterval(slots.reportTick, 5 * 60000); }, 3 * 60000);   // weekly email: lots in a slot that are not for sale
+  setTimeout(() => { slots.auditTick(); setInterval(slots.auditTick, 5 * 60000); }, 4 * 60000);     // 5 pm email: what the day's audit found
   // Unattended updates. "idle": check GitHub every 10 minutes and install a pending update once the gun has been idle
   // for updates.idleMinutes. "hour": only during updates.autoHour. "manual": never (reports page only).
   if (cfg.updates.repo) {

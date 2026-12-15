@@ -181,7 +181,7 @@
       $('nfsText').textContent = r.rows.length ? 'These lots sit in a slot, but clients cannot order them: the product is not Available on Cultivera\'s Manage Menu page.' : 'Every lot in a slot belongs to a product that is Available on Cultivera\'s Manage Menu page.';
       $('nfsWrap').style.display = r.rows.length ? '' : 'none';
       $('nfsTable').innerHTML = '<tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">On hand</th><th>Put there</th><th></th></tr>' +
-        r.rows.map(x => '<tr><td class="slot">' + esc(x.slot) + '</td><td>' + esc(x.product) + '</td><td>' + bcHtml(x.barcode) + '</td><td class="n">' + (x.inCultivera ? x.onHand : '') + '</td><td class="muted">' + esc(when(x.at)) + ' · ' + esc(x.by) + '</td><td>' + (x.inCultivera ? '' : '<span class="pill warn">no stock under this barcode in Cultivera</span>') + '</td></tr>').join('');
+        r.rows.map(x => '<tr><td class="slot">' + esc(x.slot) + '</td><td>' + esc(x.product) + '</td><td>' + bcHtml(x.barcode) + '</td><td class="n">' + (x.inCultivera ? x.onHand : x.counted != null ? x.counted + ' counted' : '') + '</td><td class="muted">' + esc(when(x.at)) + ' · ' + esc(x.by) + '</td><td>' + (x.inCultivera ? '' : '<span class="pill warn">no stock under this barcode in Cultivera</span>') + '</td></tr>').join('');
       nfsEmail(r.email);
     } catch (e) { $('nfsText').textContent = 'Could not check Cultivera: ' + e.message; }
   }
@@ -240,7 +240,7 @@
         '<div class="tablewrap"><table><tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">For sale</th><th class="n">To pick</th><th>Put there</th><th></th></tr>' +
         (rows.length ? rows.map(s => {
           if (!s.lot) return '<tr><td class="slot">' + esc(s.code) + '</td><td class="muted" colspan="5">empty <input type="text" class="mini" placeholder="lot barcode or last digits" style="width:190px;margin-left:10px" data-slot="' + esc(s.code) + '"> <button class="btn small" data-fill="' + esc(s.code) + '">Put</button></td>' +
-            '<td></td></tr>';
+            '<td>' + (s.check ? '<span class="pill warn" title="' + esc(s.check.product) + ' sold out here. The next audit checks the slot is empty.">sold out: to be checked</span>' : '') + '</td></tr>';
           const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">none for sale yet</span>') : '';
           return '<tr><td class="slot">' + esc(s.code) + '</td><td>' + esc(l.product) + flag + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td><td class="muted">' + esc(when(l.at)) + ' · ' + esc(l.by || '') + '</td>' +
             '<td><button class="btn small secondary" data-clear="' + esc(s.code) + '">Empty</button></td></tr>';

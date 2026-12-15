@@ -173,6 +173,19 @@ on pick lists, so it can be filled in and checked first.
   `minute`) the bridge emails the lots that sit in a slot whose product is not Available on the Manage Menu page, the ones put
   away in the last 7 days first, to the address the other bridge emails go to. The same list is on `/inventory` under
   **In a slot, not available for sale**, with **Email this list now**.
+- **Audit** (gun: Home, **Audit**). The same screen in another mode: scan a slot and the item in it. A lot where the page
+  says it is, with 10 or more units, is ticked off with no typing. A lot Cultivera has no stock for, or fewer than 10 of
+  (config `slotMap.audit.countUnder`; "units" = for sale plus waiting to be picked), has to be counted first; the count
+  is not shown beforehand. A lot Cultivera has no stock for needs its whole barcode (scan the label) and is put in the
+  slot under the name Cultivera had for it (`POST /v1/product/get-depleted-product-batches/`, read-only). After the
+  count: **Save in** that slot, or **Move to overstock** and scan the overstock slot.
+- **Sold-out slots.** A slot emptied by the count-0 rule is marked to be checked. The Audit screen lists those slots;
+  at the slot the user taps **Slot is empty**, or scans what is still in it (counted as above). The mark goes when the
+  slot is confirmed empty, when a lot is put in it, or when its old lot turns up in any slot.
+- **Audit email.** At 5:00 pm (config `slotMap.audit.hour` / `minute`) on a day the audit found something to fix, one
+  email: lots to add back in Cultivera (it shows 0 units) with whole barcode, product, units counted, slot, who and
+  when; barcodes Cultivera has never listed; and counts that differ from Cultivera. Nothing to fix = no email. Kept in
+  `data/audit-log.jsonl`. The bridge never changes inventory in Cultivera.
 - **Slots** are added on `/inventory` (`HC 01-36` adds a range). The page has no button to remove a slot. **Slot labels**
   print from the same page, one 2.25 x 3 inch landscape page per label (the slot and a QR code of it): all of an area, or one label.
 - **Reading the workbook.** "Read the Inventory Key workbook into the map" adds every slot on the workbook and places
