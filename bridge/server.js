@@ -2058,9 +2058,17 @@ const slots = (() => {
   }
   // The user looked: the slot is empty.
   function auditEmpty(b) {
+    seedChecks();
     const slot = bySlot(b.slot);
     if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '".');
-    if (slot.lot) throw httpError(409, 'The Inventory page has ' + slot.lot.product + ' in ' + slot.code + '. If the slot is empty, take that lot out first.');
+    if (slot.lot && b.takeOut !== true) throw httpError(409, 'The Inventory page has ' + slot.lot.product + ' in ' + slot.code + '. If the slot is empty, take that lot out first.');
+    if (slot.lot) {
+      // The page says a lot is here and the slot is empty: take it out, and tell the office when Cultivera still shows units.
+      const old = slot.lot, snap = stock.peek(), live = snap && snap.lots.get(old.barcode), expected = live ? shelf(live) : 0, by = who(b.by);
+      slot.lot = null; delete slot.check; save(); record('out', by, slot, old, 'audit: the slot is empty');
+      auditRecord({ by, slot: slot.code, lot: { barcode: old.barcode, product: old.product }, kind: expected > 0 ? 'count' : 'empty', counted: expected > 0 ? 0 : null, expected: expected > 0 ? expected : null });
+      return { ok: true, slot: pubSlot(slot, snap), was: old.product };
+    }
     const was = slot.check; delete slot.check; if (was) save();
     auditRecord({ by: who(b.by), slot: slot.code, lot: was ? { barcode: was.barcode, product: was.product } : null, kind: 'empty' });
     return { ok: true, slot: pubSlot(slot, stock.peek()) };

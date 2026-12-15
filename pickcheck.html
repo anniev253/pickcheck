@@ -366,10 +366,10 @@
     <button class="btn small primary cambtn" onclick="App.slotCamera()">📷 Camera</button>
   </div>
   <div class="result" id="slotResult"></div>
-  <div class="card" id="auditTodo" style="display:none;margin-bottom:12px"></div>
   <div class="card" style="margin-bottom:12px"><span class="label">Item</span><div id="slotLot" class="slotbox"></div></div>
   <div class="card" style="margin-bottom:12px"><span class="label">Slot</span><div id="slotSlot" class="slotbox"></div></div>
   <div class="card" id="slotAsk" style="display:none;margin-bottom:12px;border-color:var(--warn)"></div>
+  <div class="card" id="auditTodo" style="display:none;margin-bottom:12px"></div>
   <div class="card">
     <span class="label">No label to scan? Type the slot (HC 01), or the last digits of the lot</span>
     <form class="orderentry" onsubmit="event.preventDefault();App.slotTyped()">
@@ -856,18 +856,24 @@ const App = (() => {
     const c = auditInfo.checks, t = auditInfo.today;
     box.style.display = 'block';
     box.innerHTML = '<span class="label">Sold out: check these slots are empty' + (c.length ? ' (' + c.length + ')' : '') + '</span>' +
-      (c.length ? '<div style="max-height:150px;overflow:auto;font-size:14px;line-height:1.7">' + c.map(x => '<div><b>' + esc(x.slot) + '</b> · ' + esc(x.product) + '</div>').join('') + '</div>' +
-          '<div style="font-size:13px;color:var(--text-2);margin-top:6px">Go to the slot and scan its label. If something is still in it, scan that item too.</div>'
+      (c.length ? '<div style="font-size:13px;color:var(--text-2);margin-bottom:6px">Look in the slot. Nothing in it: tap Empty. Something in it: scan the slot label, then the item.</div>' +
+          '<div style="max-height:320px;overflow:auto;font-size:14px">' + c.map(x => '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--border)"><div style="flex:1;min-width:0"><b>' + esc(x.slot) + '</b> · ' + esc(x.product) + '</div><button class="btn small primary" onclick="App.auditEmptyRow(\'' + esc(x.slot) + '\')">Empty</button></div>').join('') + '</div>'
         : '<div style="font-size:14px;color:var(--text-2)">None right now.</div>') +
       '<div style="font-size:13px;color:var(--text-2);margin-top:8px">Today: ' + t.lots + ' lot' + (t.lots === 1 ? '' : 's') + ' checked, ' + t.counted + ' counted, ' + t.empty + ' slot' + (t.empty === 1 ? '' : 's') + ' confirmed empty.</div>';
   }
-  async function auditEmpty() {
-    const sl = slotJob.slot; if (!sl) return;
+  // "Slot is empty": for the slot that was scanned, or (code given) straight from the sold-out list. A slot the page
+  // says holds a lot is asked about first; the lot is then taken out of it.
+  let auditEmptyCode = '';
+  async function auditEmpty(code, takeOut) {
+    const sl = slotJob.slot, c = code || (sl && sl.code); if (!c) return;
+    if (!code && sl.lot && !takeOut) return slotAsk(sl.code + ' is empty? ' + sl.lot.product + ' will be taken out of it.', 'Slot is empty', 'auditOut');
     try {
-      await bridge('/api/audit/empty', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ slot: sl.code, by: state.picker }) });
-      slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots(); slotSay(true, sl.code + ' is empty', 'Checked. Scan the next slot.'); loadAudit();
+      const r = await bridge('/api/audit/empty', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ slot: c, by: state.picker, takeOut: !!takeOut }) });
+      slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; renderSlots(); slotSay(true, c + ' is empty', (r.was ? r.was + ' was taken out. ' : 'Checked. ') + 'Scan the next slot.'); loadAudit();
     } catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Not saved', e.message); }
+    setTimeout(focusWedge, 50);
   }
+  function auditEmptyRow(code) { auditEmptyCode = code; slotAsk(code + ' is empty? Nothing is in the slot.', 'Slot is empty', 'auditRow'); }
   function openSlots(keepCam) {
     if (keepCam !== true) slotCam = false;
     slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; slotQueue = [];
@@ -887,11 +893,11 @@ const App = (() => {
       : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? (l.zero ? ' · Cultivera shows 0 units' : ' · Cultivera has no stock for it') : l.notForSale ? ' · ' + (l.onMenu ? 'none of this lot for sale right now' : 'product not for sale yet') + ' · ' + l.onHand + ' on hand' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
     $('slotSlot').innerHTML = !sl ? '<span class="slothint">Scan the slot label, or type it below</span>'
       : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' : isAudit() && sl.check ? 'sold out: ' + esc(sl.check.product) + ' was here' : 'empty') + '</div>' +
-        (isAudit() && !sl.lot && !l ? '<button class="btn small primary" style="margin-top:10px" onclick="App.auditEmpty()">Slot is empty</button>' : '') +
-        (sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
+        (isAudit() && !l ? '<button class="btn primary" style="margin-top:10px" onclick="App.auditEmpty()">Slot is empty</button>' : '') +
+        (!isAudit() && sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
     $('slotAsk').style.display = 'none';
     if (isAudit()) $('slotSub').textContent = l && sl ? 'Check it, then answer.' : l && !sl ? 'Now scan the slot it is in.'
-      : sl && !l ? (sl.lot ? 'Now scan the item in ' + sl.code + '.' : 'If ' + sl.code + ' is empty, tap Slot is empty. If not, scan the item in it.') : 'Scan the slot label, then the item in it.';
+      : sl && !l ? 'Scan the item in ' + sl.code + '. Nothing in it? Tap Slot is empty.' : 'Scan the slot label, then the item in it.';
     else $('slotSub').textContent = l && sl ? 'Check it, then tap Confirm.' : l && !sl ? 'Now scan the slot it goes in.' : sl && !l ? (sl.lot ? 'Scan an item to put in ' + sl.code + ', or take out what is there.' : 'Now scan the item that goes in ' + sl.code + '.') : 'Scan the item label, then the slot label.';
     if (slotCamOn()) Cam.say(slotStep(), l || sl ? 'ok' : '');
   }
@@ -935,7 +941,7 @@ const App = (() => {
     if (slotJob.counted != null) text += ' ' + slotJob.counted + ' counted.';
     slotAsk(text, 'Confirm', 'put', true);
   }
-  // Audit: how many units are there? Then keep the lot in this slot, or take it to overstock.
+  // Audit: how many units are there? Then keep the lot in this slot, or move it to a slot the user scans.
   function slotAskCount() {
     if (Cam.showing('slots')) Cam.close();
     const l = slotJob.lot, sl = slotJob.slot, name = l.product || 'this lot', a = $('slotAsk');
@@ -945,7 +951,7 @@ const App = (() => {
     a.innerHTML = '<div style="font-weight:700;margin-bottom:10px">' + esc(why + ' Count the units in ' + sl.code + '.' + other) + '</div>' +
       '<form class="orderentry" onsubmit="event.preventDefault();App.slotAnswer(\'count\')"><input id="slotCount" type="text" inputmode="numeric" autocomplete="off" placeholder="How many units?"></form>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn primary" onclick="App.slotAnswer(\'count\')">Save in ' + esc(sl.code) + '</button>' +
-      '<button class="btn" onclick="App.slotAnswer(\'over\')">Move to overstock</button><button class="btn" onclick="App.slotAnswer(\'no\')">Cancel</button></div>';
+      '<button class="btn" onclick="App.slotAnswer(\'over\')">Move to another slot</button><button class="btn" onclick="App.slotAnswer(\'no\')">Cancel</button></div>';
     a.scrollIntoView({ block: 'center' }); beep(true);
     setTimeout(() => { const i = $('slotCount'); if (i) i.focus(); }, 80);
   }
@@ -970,7 +976,7 @@ const App = (() => {
       if (!/^\d{1,4}$/.test(v)) { beep(false); if (i) { i.value = ''; i.placeholder = 'Type the count: 0 to 9999'; i.focus(); } return; }
       slotJob.counted = Number(v);
       $('slotAsk').style.display = 'none'; if (i) i.blur();
-      if (what === 'over') { slotJob.slot = null; renderSlots(); $('slotSub').textContent = slotJob.counted + ' counted. Now scan the overstock slot label.'; setTimeout(focusWedge, 50); return; }
+      if (what === 'over') { slotJob.slot = null; renderSlots(); $('slotSub').textContent = slotJob.counted + ' counted. Now scan the label of the slot it is moving to.'; setTimeout(focusWedge, 50); return; }
       const l = slotJob.lot, sl = slotJob.slot;
       slotJob.extra = { counted: slotJob.counted };
       if (sl.lot && sl.lot.barcode !== l.barcode) slotJob.extra.replace = true;
@@ -980,6 +986,8 @@ const App = (() => {
       return;
     }
     $('slotAsk').style.display = 'none';
+    if (what === 'auditOut') return auditEmpty('', true);
+    if (what === 'auditRow') { const c = auditEmptyCode; auditEmptyCode = ''; return auditEmpty(c); }
     if (what === 'no') { openSlots(true); slotCamBack('Cancelled. Nothing was saved. Scan the item label.'); return; }
     if (what === 'empty') {
       const sl = slotJob.slot; if (!sl) return;
@@ -1664,7 +1672,7 @@ const App = (() => {
   }
   boot();
 
-  return { openSlots, openInventory, openAudit, auditEmpty, slotTyped, slotAnswer, slotAskEmpty, openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
+  return { openSlots, openInventory, openAudit, auditEmpty: () => auditEmpty(), auditEmptyRow, slotTyped, slotAnswer, slotAskEmpty, openLeaving, loadOrder, refreshOrder, finishPick, copyReport, backToPick, goHome, clearOrder, openKeyEntry, submitKeyEntry, closeSheet, handleScan, setPicker, flush, signIn, signOut,
            currentOrderNo: () => order ? order.orderNo : '',
            openCamera: Cam.open, closeCamera: () => { slotCam = false; Cam.close(); }, slotCamera, toggleTorch: Cam.toggleTorch, capturePhoto: Cam.capture, photoOpen: Cam.openFound, photoRetake: Cam.retake };
 })();
