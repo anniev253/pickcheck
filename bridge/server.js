@@ -1708,7 +1708,7 @@ const stock = (() => {
   const batchBody = (take, skip, extra) => Object.assign({ Page: { take, skip, page: skip / take + 1, pageSize: take, sort: [{ field: 'BatchDate', dir: 'desc' }] }, FilterKey: '', Status: 0, Barcode: null, FilterStatus: null,
     Rooms: [], ShowWithoutStock: false, Locations: [], ProductId: null, ShowNoTestResult: false, HideLockedBatches: false, ShowOnlyExcluded: false, ShowOnlyB2BListed: false, UseScanBarcodes: false, ScanBarcodes: [], IsNonCannabis: false }, extra || {});
   const batchLot = (b, onMenu) => ({ barcode: String(b.Barcode || '').replace(/\D/g, ''), product: b.ProductName || b.Name || '', line: b.SubProductLine || b.ProductLine || '', units: 0, onOrders: 0, toPick: 0,
-    onHand: num(b.RemainingQuantity), onMenu: onMenu.has(Number(b.ProductId)), notForSale: true });
+    onHand: num(b.RemainingQuantity), free: num(b.RemainingQuantity) - num(b.UnitsAllocated) - num(b.UnitsOnHold), onMenu: onMenu.has(Number(b.ProductId)), notForSale: true });
   // One lot that is not on the for-sale list, by its whole barcode or its last 4+ digits (Cultivera matches the digits
   // anywhere in the barcode; only lots that END in them count here).
   async function batch(code) {
@@ -1909,7 +1909,8 @@ const slots = (() => {
 
   // Lots sitting in a slot that clients cannot order: the lot's parent product is not Available on Cultivera's Manage
   // Menu page, or the lot is not in the Batches list at all (no stock under that barcode). A lot whose product is on the
-  // menu is not listed, whatever its own batch says.
+  // menu is not listed, whatever its own batch says. Nor is a lot with nothing left to sell: every unit of it is already
+  // held by orders (Cultivera shows such a sold-out product as not available too).
   async function notForSale() {
     const s = await stock.get(), all = (await stock.batches()).lots, rows = [];
     for (const slot of load().slots) {
@@ -1918,7 +1919,7 @@ const slots = (() => {
       if (live && live.units > 0) continue;
       let b = all.get(l.barcode);
       if (!b && l.barcode.length < 17) { const hits = [...all.values()].filter(x => x.barcode.endsWith(l.barcode)); if (hits.length === 1) b = hits[0]; }
-      if (b ? b.onMenu : !!live) continue;                             // its product is on the menu, or an open order holds it
+      if (b ? (b.onMenu || !(b.free > 0)) : !!live) continue;          // its product is on the menu, or orders hold all of it
       rows.push({ slot: slot.code, area: slot.area || '', product: (b && b.product) || l.product, barcode: (b && b.barcode) || l.barcode, inCultivera: !!b, onHand: b ? b.onHand : 0, at: l.at, by: l.by || '' });
     }
     return rows;
