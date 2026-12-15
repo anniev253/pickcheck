@@ -145,6 +145,17 @@
     <div style="flex:1;min-width:240px"><div style="font-weight:700">Gun: a count needs a scanned label</div><div class="muted" id="csText">Checking…</div></div>
     <button class="range-btn secondary" id="csBtn" style="display:none"></button>
   </div>
+  <div class="notice" id="pwBox" style="margin:10px 0 0">
+    <div style="font-weight:700">Team password</div>
+    <div class="muted" id="pwText">The one password everyone uses to sign in to this site: the gun, tablets and computers.</div>
+    <form id="pwForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+      <input id="pwCur" type="password" placeholder="Current password" autocomplete="current-password" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:210px">
+      <input id="pwNew" type="password" placeholder="New password (8 or more characters)" autocomplete="new-password" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:210px">
+      <input id="pwNew2" type="password" placeholder="New password again" autocomplete="new-password" style="font-family:var(--sans);font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;min-width:210px">
+      <label style="font-size:13px;display:flex;align-items:center;gap:6px"><input type="checkbox" id="pwOut"> Sign out every other device</label>
+      <button class="range-btn" id="pwBtn" type="submit">Change password</button>
+    </form>
+  </div>
   <div class="notice" id="ccBox" style="margin:10px 0 0">
     <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <div style="flex:1;min-width:240px"><div style="font-weight:700">Morning CCRS manifest check</div><div class="muted" id="ccText">Checking…</div></div>
@@ -353,6 +364,20 @@
     $('csBtn').disabled = false;
   };
   csStatus();
+
+  /* ---- team password ---- */
+  $('pwForm').onsubmit = async ev => {
+    ev.preventDefault();
+    const cur = $('pwCur').value, next = $('pwNew').value;
+    if (next !== $('pwNew2').value) { $('pwText').textContent = 'The two new passwords are not the same. Nothing was changed.'; return; }
+    $('pwBtn').disabled = true;
+    try {
+      const r = await post('/api/settings/password', { current: cur, next, signOutOthers: $('pwOut').checked });
+      $('pwText').textContent = 'Changed. ' + (r.others ? r.signedOut + ' other device' + (r.signedOut === 1 ? ' was' : 's were') + ' signed out and need' + (r.signedOut === 1 ? 's' : '') + ' the new password.' : 'Devices already signed in stay signed in. Anyone signing in from now on needs the new password.');
+      $('pwCur').value = $('pwNew').value = $('pwNew2').value = ''; $('pwOut').checked = false;
+    } catch (e) { $('pwText').textContent = 'Not changed: ' + e.message; }
+    $('pwBtn').disabled = false;
+  };
 
   /* ---- morning CCRS manifest check ---- */
   let ccPoll = null, ccFilled = false;

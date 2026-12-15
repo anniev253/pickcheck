@@ -531,6 +531,28 @@ function signOut(req, res) {
   return send(res, 200, { ok: true });
 }
 
+// Change the shared password from /admin. The current password is asked for again, so a signed-in device left lying
+// around cannot change it. Devices already signed in stay signed in unless signOutOthers is set. Never logged.
+function changePassword(req, res, body) {
+  const ip = clientIp(req);
+  if (!loginAllowed(ip)) return send(res, 429, { error: 'Too many attempts. Wait 15 minutes and try again.' });
+  body = body || {};
+  const next = String(body.next || '');
+  if (cfg.appPassword && !safeEqual(body.current || '', cfg.appPassword)) return send(res, 400, { error: 'The current password is wrong.' });
+  if (next.length < 8) return send(res, 400, { error: 'The new password needs at least 8 characters.' });
+  if (next !== next.trim()) return send(res, 400, { error: 'The new password cannot start or end with a space.' });
+  if (cfg.appPassword && safeEqual(next, cfg.appPassword)) return send(res, 400, { error: 'That is the current password.' });
+  saveConfigPatch({ appPassword: next }); cfg.appPassword = next;
+  let out = 0;
+  if (body.signOutOthers === true) {
+    const mine = cookiesOf(req).pc_session;
+    for (const t of Object.keys(sessions)) if (t !== mine) { delete sessions[t]; out++; }
+    saveSessions();
+  }
+  log('Team password changed from ' + ip + (body.signOutOthers === true ? '; ' + out + ' other device(s) signed out' : ''));
+  return send(res, 200, { ok: true, signedOut: out, others: body.signOutOthers === true });
+}
+
 // ---------------------------------------------------------------- ERP link (Oleum Hub deliveries page)
 // Mirrors what "Mark picked" does on production.oleumlabs.com/sales/deliveries: sign in to the Hub as a user and update
 // crm_deliveries.pick_status for the order.
@@ -2237,6 +2259,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && p === '/api/slots/remove') return send(res, 200, slots.remove(await readBody(req)));
       if (req.method === 'POST' && p === '/api/slots/import') return send(res, 200, await slots.importWorkbook(await readBody(req)));
       if (req.method === 'POST' && p === '/api/settings/slot-map') { const b = await readBody(req); const on = b.use === true; saveConfigPatch({ slotMap: { use: on } }); cfg.slotMap.use = on; cache.clear(); log('Pick-list locations now come from ' + (on ? 'the slot map' : 'the workbook')); return send(res, 200, { use: on }); }
+      if (req.method === 'POST' && p === '/api/settings/password') return changePassword(req, res, await readBody(req));
       if (req.method === 'POST' && p === '/api/settings/count-scan') { const b = await readBody(req); const on = b.on === true; saveConfigPatch({ countNeedsScan: on }); cfg.countNeedsScan = on; log('Count needs a scanned label: ' + (on ? 'ON' : 'off')); return send(res, 200, { countNeedsScan: on }); }
       if (req.method === 'POST' && p === '/api/override/request') return send(res, 200, await overrides.request(await readBody(req)));
       if (req.method === 'POST' && p === '/api/override/decide') { const b = await readBody(req); return send(res, 200, overrides.decide(b.id, b.k, b.allow === true)); }

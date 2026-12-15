@@ -49,6 +49,8 @@ with HTTPS, and the app is protected by a shared password. The site uses its own
 its DNS stays at GoDaddy and no record on it is touched.
 
 1. In `config.json`, set `"appPassword"` to the team password everyone will use to sign in.
+   After that it is changed on `/admin` → **Team password** (asks for the current one; devices already
+   signed in stay signed in unless "Sign out every other device" is ticked).
    (While it is empty the app is open to anyone on the LAN, which is fine for local testing only.)
 2. Cloudflare dashboard > **Domain Registration** > Register domains > `oleumorders.com`.
    A domain registered at Cloudflare is automatically a zone in the account, which is all the
