@@ -77,7 +77,7 @@
 <div class="appbar"><img src="/static/oleum-wordmark-white.png" alt="Oleum"><span class="eyebrow">Orders · Inventory</span><nav><a href="/reports">Reports</a><a href="/inventory" class="on">Inventory</a><a href="/admin">Admin</a><a href="/">Pick app</a></nav></div>
 <div class="wrap">
   <div class="row" style="justify-content:space-between"><h1>Inventory</h1><div class="row"><span class="muted" id="readAt"></span><button class="btn secondary" id="readBtn" title="Read Cultivera now">Sync</button></div></div>
-  <div class="muted" style="margin-top:4px">Where every lot sits. One lot per slot. A slot empties when its lot is moved, taken out by hand, or its count reaches 0 in Cultivera.</div>
+  <div class="muted" style="margin-top:4px">Where every lot sits. One lot per slot. A lot stays in its slot until someone moves it or takes it out. A lot that sells out in Cultivera stays too, marked sold out.</div>
   <div id="msg"></div>
   <div class="notice" id="modeBox" style="display:none">
     <div class="row"><div style="flex:1;min-width:240px"><b id="modeTitle"></b><div class="muted" id="modeText"></div></div><button class="btn secondary" id="modeBtn"></button></div>
@@ -92,11 +92,11 @@
   </div>
 
   <h2>Slots by area</h2>
-  <div class="row" style="margin-bottom:4px"><input type="text" id="slFilter" placeholder="Filter by slot, product or barcode" style="flex:1;max-width:360px"><label class="muted"><input type="checkbox" id="slEmptyOnly"> empty slots only</label></div>
+  <div class="row" style="margin-bottom:4px"><input type="text" id="slFilter" placeholder="Filter by slot, product or barcode" style="flex:1;max-width:360px"><label class="muted"><input type="checkbox" id="slEmptyOnly"> empty slots only</label><label class="muted"><input type="checkbox" id="slSoldOnly"> sold out only</label></div>
   <div id="areas"></div>
 
   <h2>Location history</h2>
-  <div class="muted" style="margin-bottom:8px">Where a lot has been: the slot, when it was put there, and when and why it left. This also finds a lot that sold out and is no longer on the page.</div>
+  <div class="muted" style="margin-bottom:8px">Where a lot has been: the slot, when it was put there, and when and why it left. It shows when a lot sold out, and still finds a lot after it has been taken out of its slot.</div>
   <div class="row" style="margin-bottom:8px"><input type="text" id="hiQ" placeholder="Product name, barcode digits, or a slot (e.g. HC 04)" style="flex:1;max-width:420px"></div>
   <div class="muted" id="hiNote" style="margin-bottom:8px"></div>
   <div class="tablewrap" style="max-height:560px;overflow:auto"><table id="hiTable"></table></div>
@@ -146,7 +146,7 @@
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const bcHtml = bc => '<span class="bc" title="' + esc(bc) + '">…<b>' + esc(bc.slice(-6)) + '</b></span>';
   const when = iso => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read', linked: 'Matched to Cultivera' };
+  const WHAT = { put: 'Put in slot', move: 'Moved', out: 'Taken out', 'slots added': 'Slots added', 'slot removed': 'Slot removed', 'workbook read': 'Workbook read', linked: 'Matched to Cultivera', 'sold out': 'Sold out (stays in slot)', 'in stock again': 'In stock again' };
   let view = null, me = 'Office';
   // The lots Cultivera has on hand with no slot: off the page unless asked for (the choice is kept on this computer).
   let wantArea = '';   // the area just added to: its labels are shown next
@@ -216,7 +216,7 @@
     $('modeBtn').textContent = v.use ? 'Go back to the workbook' : 'Switch pick lists to this page';
     $('unBox').style.display = showStock ? 'block' : 'none';
     $('stockToggle').textContent = showStock ? 'Hide the lots Cultivera has on hand' : 'Show the lots Cultivera has on hand with no slot';
-    $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty]].concat(showStock ? [['Lots with no slot', c.unplaced, c.unplaced > 0]] : [], [['In a slot, gone from stock', c.gone, c.gone > 0]])
+    $('totals').innerHTML = [['Slots', c.slots], ['Filled', c.filled], ['Empty', c.empty]].concat(showStock ? [['Lots with no slot', c.unplaced, c.unplaced > 0]] : [], [['In a slot, sold out', c.gone, c.gone > 0]])
       .map(([k, n, bad]) => '<div class="tot' + (bad ? ' bad' : '') + '"><div class="k">' + k + '</div><div class="v">' + n + '</div></div>').join('');
     $('stockLine').innerHTML = v.stock && !showStock ? '' : v.stock ? 'Stock read from Cultivera ' + esc(when(v.stock.at)) + ': ' + v.stock.lots + ' lots on hand (for sale, or waiting to be picked for one of ' + v.stock.orders + ' open orders). <a href="#" id="again">Read again</a>'
       : '<span style="color:var(--err);font-weight:700">Cultivera could not be read: ' + esc(v.stockError) + '</span> <a href="#" id="again">Try again</a>';
@@ -236,6 +236,7 @@
   }
 
   function renderUnplaced() {
+    if (!view) return;
     const q = $('unFilter').value.trim().toLowerCase();
     const rows = view.unplaced.filter(l => !q || (l.product + ' ' + l.line + ' ' + l.barcode).toLowerCase().includes(q));
     $('unTable').innerHTML = !view.unplaced.length ? '<tr><td class="empty">' + (view.stock ? 'Every lot in stock has a slot.' : 'Stock has not been read.') + '</td></tr>'
@@ -246,18 +247,19 @@
   }
 
   function renderAreas() {
-    const q = $('slFilter').value.trim().toLowerCase(), only = $('slEmptyOnly').checked;
+    if (!view) return;   // a filter clicked before the first reading has arrived
+    const q = $('slFilter').value.trim().toLowerCase(), only = $('slEmptyOnly').checked, sold = $('slSoldOnly').checked;
     const open = new Set([...document.querySelectorAll('details.area[open]')].map(d => d.dataset.area));
     const first = !document.querySelector('details.area');
     $('areas').innerHTML = !view.areas.length ? '<div class="notice empty">No slots yet. Add them below, or read the workbook.</div>' : view.areas.map(a => {
-      const rows = a.slots.filter(s => (!only || !s.lot) && (!q || (s.code + ' ' + (s.lot ? s.lot.product + ' ' + s.lot.barcode : '')).toLowerCase().includes(q)));
+      const rows = a.slots.filter(s => (!only || !s.lot) && (!sold || (s.lot && s.lot.soldOut)) && (!q || (s.code + ' ' + (s.lot ? s.lot.product + ' ' + s.lot.barcode : '')).toLowerCase().includes(q)));
       const filled = a.slots.filter(s => s.lot).length;
-      return '<details class="area" data-area="' + esc(a.name) + '"' + (open.has(a.name) || q || only || (first && view.areas.length <= 3) ? ' open' : '') + '><summary>' + esc(a.name || 'No area') + '<span>' + filled + ' of ' + a.slots.length + ' filled</span></summary>' +
+      return '<details class="area" data-area="' + esc(a.name) + '"' + (open.has(a.name) || q || only || (sold && rows.length) || (first && view.areas.length <= 3) ? ' open' : '') + '><summary>' + esc(a.name || 'No area') + '<span>' + filled + ' of ' + a.slots.length + ' filled</span></summary>' +
         '<div class="tablewrap"><table><tr><th>Slot</th><th>Product</th><th>Lot</th><th class="n">For sale</th><th class="n">To pick</th><th>Put there</th><th></th></tr>' +
         (rows.length ? rows.map(s => {
           if (!s.lot) return '<tr><td class="slot">' + esc(s.code) + '</td><td class="muted" colspan="5">empty <input type="text" class="mini" placeholder="lot barcode or last digits" style="width:190px;margin-left:10px" data-slot="' + esc(s.code) + '"> <button class="btn small" data-fill="' + esc(s.code) + '">Put</button></td>' +
-            '<td>' + (s.check ? '<span class="pill warn" title="' + esc(s.check.product) + ' sold out here. The next audit checks the slot is empty.">sold out: to be checked</span>' : '') + '</td></tr>';
-          const l = s.lot, flag = l.inStock === false ? (l.seen ? ' <span class="pill warn">gone from stock</span>' : ' <span class="pill">none for sale yet</span>') : '';
+            '<td>' + (s.check ? '<span class="pill warn" title="' + esc(s.check.product) + ' sold out here and the slot was emptied automatically (the rule until Dec 23). The next audit checks the slot is empty.">sold out: to be checked</span>' : '') + '</td></tr>';
+          const l = s.lot, flag = l.inStock === false ? (l.seen ? (l.soldOut ? ' <span class="pill warn" title="Cultivera shows 0 units of this lot. It stays here until someone takes it out.">sold out ' + esc(new Date(l.soldOut).toLocaleDateString([], { month: 'short', day: 'numeric' })) + '</span>' : ' <span class="pill warn" title="Cultivera shows none for sale and none waiting to be picked.">none for sale now</span>') : ' <span class="pill">none for sale yet</span>') : '';
           return '<tr><td class="slot">' + esc(s.code) + '</td><td>' + esc(l.product) + flag + '</td><td>' + bcHtml(l.barcode) + '</td><td class="n">' + l.units + '</td><td class="n">' + (l.toPick || '') + '</td><td class="muted">' + esc(when(l.at)) + ' · ' + esc(l.by || '') + '</td>' +
             '<td><button class="btn small secondary" data-clear="' + esc(s.code) + '">Empty</button></td></tr>';
         }).join('') : '<tr><td colspan="7" class="empty">Nothing matches.</td></tr>') + '</table></div></details>';
@@ -285,8 +287,9 @@
           (c.kind === 'zero' ? '<b>' + unitsOf(c.units) + ' found</b>. Cultivera showed 0, so they went on the 5 pm email to add back.'
             : c.kind === 'never' ? '<b>' + unitsOf(c.units) + ' found</b>. Cultivera has never listed this barcode; it went on the 5 pm email.'
             : 'counted ' + c.units + (c.expected != null ? ', Cultivera showed ' + c.expected : '') + '.') + '</div>').join('');
+        const notes = st.notes.map(n => '<div>' + (n.what === 'sold out' ? '<b>Sold out</b> ' + esc(whenY(n.at)) + ': Cultivera showed 0 units. It stayed in the slot.' : '<b>In stock again</b> ' + esc(whenY(n.at)) + (n.detail ? ': ' + esc(n.detail) + '.' : '.')) + '</div>').join('');
         return '<tr' + (i === 0 ? ' style="border-top:2px solid var(--line)"' : '') + '><td class="wrapcell">' + (i === 0 ? '<b>' + esc(g.product || 'No name recorded') + '</b>' + (g.names.length ? '<div class="muted">also recorded as ' + esc(g.names.join('; ')) + '</div>' : '') +
-          '<div>' + (g.now ? '<span class="pill ok">now in ' + esc(g.now) + '</span>' : '<span class="pill">in no slot now</span>') + '</div>' : '') + '</td><td>' + (i === 0 ? bcFull(g.barcode) : '') + '</td><td class="slot">' + esc(st.slot) + '</td><td>' + put + '</td><td>' + left + '</td><td style="white-space:normal;min-width:150px">' + esc(st.why) + counts + '</td></tr>';
+          '<div>' + (g.now ? '<span class="pill ok">now in ' + esc(g.now) + '</span>' : '<span class="pill">in no slot now</span>') + '</div>' : '') + '</td><td>' + (i === 0 ? bcFull(g.barcode) : '') + '</td><td class="slot">' + esc(st.slot) + '</td><td>' + put + '</td><td>' + left + '</td><td style="white-space:normal;min-width:150px">' + notes + esc(st.why) + counts + '</td></tr>';
       }).join('')).join('');
     } catch (e) { if (seq === hiSeq) $('hiTable').innerHTML = '<tr><td class="empty">' + esc(e.message) + '</td></tr>'; }
   }
@@ -326,7 +329,7 @@
   document.addEventListener('keydown', e => { if (e.key !== 'Enter' || !e.target.matches('input.mini')) return; const b = e.target.parentElement.querySelector('button'); if (b) b.click(); });
   const findSlot = code => { for (const a of view.areas) for (const s of a.slots) if (s.code === code) return s; return null; };
 
-  $('unFilter').oninput = renderUnplaced; $('slFilter').oninput = renderAreas; $('slEmptyOnly').onchange = renderAreas;
+  $('unFilter').oninput = renderUnplaced; $('slFilter').oninput = renderAreas; $('slEmptyOnly').onchange = renderAreas; $('slSoldOnly').onchange = renderAreas;
   $('addBtn').onclick = async () => {
     try { const r = await call('/api/slots/add', { area: $('addArea').value, codes: $('addCodes').value, by: me }); say(r.added + ' slot' + (r.added === 1 ? '' : 's') + ' added' + (r.skipped.length ? '; already on the map: ' + r.skipped.join(', ') : '') + '.' + (r.added ? ' Their labels are under Slot labels.' : ''), r.added > 0); if (r.added) { wantArea = $('addArea').value.trim(); $('addCodes').value = ''; } load(); }
     catch (e) { say(e.message, false); }

@@ -157,15 +157,20 @@ on pick lists, so it can be filled in and checked first.
 - **Putting a lot in a slot.** On the gun: Home, **Inventory**, scan the lot label and the slot label in either order. With no
   label to scan, type the slot (`HC 01`) or the lot's last digits. On `/inventory`: type a slot next to a lot, or a lot next
   to an empty slot. A lot put in a new slot leaves its old one. A slot that holds another lot asks before it is replaced.
-- **When a slot empties.** When its lot is moved, when someone takes it out by hand, or when its count reaches 0: none for
-  sale and none waiting to be picked, on two stock readings at least 20 minutes apart. Nothing is emptied while Cultivera
-  cannot be read. There is no "move to overstock below N units" rule.
+- **When a slot empties.** Only when a person moves its lot or takes it out: on the gun (Inventory, scan the slot,
+  **Take this lot out**; or Audit, **Empty** / **Slot is empty**) or on `/inventory` (**Empty**). Nothing empties by
+  itself. There is no "move to overstock below N units" rule.
+- **Sold out.** A lot with none for sale and none waiting to be picked on two stock readings at least 20 minutes apart,
+  and no units in Cultivera's Batches list either, is marked **sold out** and stays in its slot (the count in Cultivera
+  can be wrong; units may still be on the shelf). The mark goes when Cultivera shows stock for it again. Both are
+  written to the change log. `/inventory` has a **sold out only** filter. Until 2026-12-23 such a slot was emptied
+  automatically.
 - **A lot that is not for sale yet** is put away like any other: when a lot is not on the for-sale list the bridge looks
   it up in Cultivera's Inventory > Batches list (`POST /v1/product/get-product-batches/`, read-only) and uses its real
   barcode and product name. Whether clients can order it is read one level up, from the Manage Menu page
   (`POST /v1/product/menu`, `Status` 1 = Available): the lot's parent product is Available there or it is not. The
-  batch's own Availability flag is not used. The gun and the page say when clients cannot order the product yet. It is left alone (never emptied by the
-  count-0 rule) until Cultivera has it for sale or on an order.
+  batch's own Availability flag is not used. The gun and the page say when clients cannot order the product yet. It is never marked sold out
+  until Cultivera has had it for sale or on an order.
 - **A lot Cultivera has no stock for at all** can still be put away, by its whole barcode or its last digits: the gun
   asks first, the page asks for the product name. It takes its real barcode, name and counts once Cultivera lists a lot
   ending in those digits.
@@ -179,7 +184,8 @@ on pick lists, so it can be filled in and checked first.
   is not shown beforehand. A lot Cultivera has no stock for needs its whole barcode (scan the label) and is put in the
   slot under the name Cultivera had for it (`POST /v1/product/get-depleted-product-batches/`, read-only). After the
   count: **Save in** that slot, or **Move to another slot** and scan the slot it goes to.
-- **Sold-out slots.** A slot emptied by the count-0 rule is marked to be checked. The Audit screen lists those slots;
+- **Sold-out slots.** A slot whose lot is marked sold out (and has not been counted since), and a slot the old rule
+  emptied, is to be checked. The Audit screen lists those slots;
   the user taps **Empty** on the list, or scans the slot and taps **Slot is empty**, or scans what is still in it
   (counted as above). **Slot is empty** on a slot the page says holds a lot takes that lot out; when Cultivera still
   shows units of it, it goes in the audit email as counted 0. The mark goes when the

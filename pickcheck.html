@@ -840,7 +840,7 @@ const App = (() => {
     return l && !sl ? (l.product || 'Lot ' + tail(l.barcode)) + '. Now scan the slot label.' : sl && !l ? sl.code + '. Now scan the item that goes in it.' : 'Scan the item label, then the slot label.';
   }
   // Audit is this same screen in another mode: scan a slot and the item in it. A lot Cultivera has no stock for, or fewer
-  // than 10 of, is counted. Slots whose lot sold out are listed to be checked: empty, or count what is still there.
+  // than 10 of, is counted. Slots whose lot sold out are listed to be checked: empty (the lot is taken out), or count what is still there.
   let slotMode = 'put', auditInfo = null;
   const isAudit = () => slotMode === 'audit';
   function openInventory() { slotMode = 'put'; openSlots(); }
@@ -873,7 +873,13 @@ const App = (() => {
     } catch (e) { if (e.message !== 'Sign in required.') slotSay(false, 'Not saved', e.message); }
     setTimeout(focusWedge, 50);
   }
-  function auditEmptyRow(code) { auditEmptyCode = code; slotAsk(code + ' is empty? Nothing is in the slot.', 'Slot is empty', 'auditRow'); }
+  // A row of the sold-out list: the slot still holds its sold-out lot (it is taken out), or the old rule already emptied it.
+  let auditEmptyTake = false;
+  function auditEmptyRow(code) {
+    const row = ((auditInfo && auditInfo.checks) || []).find(x => x.slot === code);
+    auditEmptyCode = code; auditEmptyTake = !!(row && row.filled);
+    slotAsk(code + ' is empty? ' + (auditEmptyTake ? row.product + ' will be taken out of it.' : 'Nothing is in the slot.'), 'Slot is empty', 'auditRow');
+  }
   function openSlots(keepCam) {
     if (keepCam !== true) slotCam = false;
     slotJob = { lot: null, lotSlot: '', slot: null, extra: {} }; slotQueue = [];
@@ -892,7 +898,7 @@ const App = (() => {
     $('slotLot').innerHTML = !l ? '<span class="slothint">Scan the item label</span>'
       : '<b>' + esc(l.product || 'Lot not listed in Cultivera yet') + '</b><div class="slotmeta">lot ' + esc(tail(l.barcode)) + (l.unknown ? (l.zero ? ' · Cultivera shows 0 units' : ' · Cultivera has no stock for it') : l.notForSale ? ' · ' + (l.onMenu ? 'none of this lot for sale right now' : 'product not for sale yet') + ' · ' + l.onHand + ' on hand' : ' · ' + l.units + ' for sale' + (l.toPick ? ' · ' + l.toPick + ' to pick' : '')) + ' · ' + (slotJob.lotSlot ? 'now in ' + esc(slotJob.lotSlot) : 'no slot yet') + '</div>';
     $('slotSlot').innerHTML = !sl ? '<span class="slothint">Scan the slot label, or type it below</span>'
-      : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' : isAudit() && sl.check ? 'sold out: ' + esc(sl.check.product) + ' was here' : 'empty') + '</div>' +
+      : '<b>' + esc(sl.code) + '</b><div class="slotmeta">' + esc(sl.area) + ' · ' + (sl.lot ? 'holds ' + esc(sl.lot.product) + ' (lot ' + esc(tail(sl.lot.barcode)) + ')' + (sl.lot.soldOut ? ' · sold out in Cultivera' : '') : isAudit() && sl.check ? 'sold out: ' + esc(sl.check.product) + ' was here' : 'empty') + '</div>' +
         (isAudit() && !l ? '<button class="btn primary" style="margin-top:10px" onclick="App.auditEmpty()">Slot is empty</button>' : '') +
         (!isAudit() && sl.lot && !l ? '<button class="btn small danger" style="margin-top:10px" onclick="App.slotAskEmpty()">Take this lot out of ' + esc(sl.code) + '</button>' : '');
     $('slotAsk').style.display = 'none';
@@ -987,7 +993,7 @@ const App = (() => {
     }
     $('slotAsk').style.display = 'none';
     if (what === 'auditOut') return auditEmpty('', true);
-    if (what === 'auditRow') { const c = auditEmptyCode; auditEmptyCode = ''; return auditEmpty(c); }
+    if (what === 'auditRow') { const c = auditEmptyCode; auditEmptyCode = ''; return auditEmpty(c, auditEmptyTake); }
     if (what === 'no') { openSlots(true); slotCamBack('Cancelled. Nothing was saved. Scan the item label.'); return; }
     if (what === 'empty') {
       const sl = slotJob.slot; if (!sl) return;

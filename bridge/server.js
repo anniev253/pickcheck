@@ -60,8 +60,9 @@ function loadConfig() {
   out.ccrs = Object.assign({ mode: 'preview', hour: 6, minute: 0, recheckMinutes: 90, inbox: 'info@oleumlabs.com', maxPerRun: 30 }, c.ccrs || {});
   if (!/^(off|preview|live)$/.test(out.ccrs.mode)) out.ccrs.mode = 'preview';
   // Slot map (/slots): use = pick lists read their locations from the slot map instead of the Inventory Key workbook
-  // (off until switched on); autoClear = a slot empties by itself when its lot is gone from stock.
-  out.slotMap = Object.assign({ use: false, autoClear: true }, c.slotMap || {});
+  // (off until switched on). A slot never empties by itself: a lot that sells out stays in it, marked sold out, until a
+  // person takes it out.
+  out.slotMap = Object.assign({ use: false }, c.slotMap || {});
   // report = the weekly email of lots in a slot that clients cannot order (day 1 = Monday, bridge PC time).
   out.slotMap.report = Object.assign({ on: true, day: 1, hour: 7, minute: 0 }, out.slotMap.report || {});
   // audit = when the day's audit findings are emailed (bridge PC time), and under how many units a lot has to be counted.
@@ -1626,7 +1627,8 @@ const { productLine } = require('./locations.js');
 // filled in and checked alongside the workbook, and pick lists keep reading the workbook.
 //   stock = every lot Cultivera has on hand right now: units for sale, plus units held by orders that are not released.
 //   slots = the shelves, in data/slots.json. One lot per slot. A lot is put in a slot from the gun (scan the lot, scan the
-//           slot) or on /slots. A slot empties when its lot is moved, cleared by hand, or gone from stock (count 0).
+//           slot) or on /slots. A slot empties when its lot is moved or taken out by a person. A lot that sells out stays
+//           in its slot, marked sold out.
 const stock = (() => {
   let snap = null, busy = null, lastError = '';
   const post = (p, body) => api(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -1786,7 +1788,7 @@ const slots = (() => {
     const rows = []; try { for (const line of fs.readFileSync(LOG, 'utf8').split('\n')) { if (!line.trim()) continue; try { rows.push(JSON.parse(line)); } catch (e) {} } } catch (e) {}
     const stays = [], open = new Map(), lastEnd = new Map(), books = [];
     const same = (a, b) => !!a && !!b && (a === b || a.endsWith(b) || b.endsWith(a));
-    const make = (slotCode, bc, product, from, by, how, note) => { const st = { slot: slotCode, barcode: bc, product: product || '', names: new Set(product ? [product] : []), from: from || '', fromBy: by || '', how, fromNote: note || '', approx: false, to: '', toBy: '', why: '', gone: false, counts: [] }; stays.push(st); return st; };
+    const make = (slotCode, bc, product, from, by, how, note) => { const st = { slot: slotCode, barcode: bc, product: product || '', names: new Set(product ? [product] : []), from: from || '', fromBy: by || '', how, fromNote: note || '', approx: false, to: '', toBy: '', why: '', gone: false, counts: [], notes: [] }; stays.push(st); return st; };
     const named = (st, product) => { if (product) { st.names.add(product); st.product = product; } };
     const end = (st, at, by, why) => { const k = keyOf(st.slot); st.to = at; st.toBy = by || ''; st.why = why; if (open.get(k) === st) open.delete(k); if (!(lastEnd.get(k) > at)) lastEnd.set(k, at); };
     // A stay the log has no start for (the workbook placed the lot, or the line is missing): it starts at the workbook
@@ -1810,11 +1812,13 @@ const slots = (() => {
         open.set(k, make(x.slot, x.lot, x.product, x.at, x.by, from ? 'move' : 'put', from ? 'Moved from ' + from : ''));
       } else if (x.what === 'out') {
         const d = x.detail || '';
-        const why = /^count is 0/.test(d) ? 'Sold out: count reached 0 in Cultivera' : /^audit: the slot is empty/.test(d) ? 'Audit: the slot was found empty' : /^replaced by /.test(d) ? 'Replaced by ' + d.slice(12) : d === 'taken out by hand' ? 'Taken out by hand' : d || 'Taken out';
+        const why = /^count is 0/.test(d) ? 'Sold out: count reached 0 in Cultivera. Emptied automatically (the rule until Dec 23, 2026)' : /^audit: the slot is empty/.test(d) ? 'Audit: the slot was found empty' : /^replaced by /.test(d) ? 'Replaced by ' + d.slice(12) : d === 'taken out by hand' ? 'Taken out by hand' : d || 'Taken out';
         if (cur && !same(cur.barcode, x.lot)) { cur.gone = true; open.delete(k); cur = null; }
         const st = cur || synth(x.slot, x.lot, x.product, x.at);
         named(st, x.product); if (x.lot.length > st.barcode.length) st.barcode = x.lot;
         end(st, x.at, x.by, why);
+      } else if (x.what === 'sold out' || x.what === 'in stock again') {
+        if (cur && same(cur.barcode, x.lot)) cur.notes.push({ at: x.at, what: x.what, detail: x.what === 'in stock again' ? x.detail || '' : '' });
       } else if (x.what === 'linked') {
         if (!cur) open.set(k, cur = make(x.slot, x.lot, x.product, '', '', '', ''));
         cur.barcode = x.lot; named(cur, x.product);
@@ -1860,7 +1864,7 @@ const slots = (() => {
     const max = mode === 'recent' ? 40 : 80;
     return { q, mode, slot: slotKey ? (g => g ? g.code : q)(bySlot(q)) : '', total: list.length, since: rows.length ? rows[0].at : '',
       lots: list.slice(0, max).map(g => ({ barcode: g.barcode, product: g.product, names: [...g.names].filter(n => n && n !== g.product), now: g.now,
-        stays: g.stays.map(st => ({ slot: st.slot, from: st.from, fromBy: st.fromBy, how: st.how, fromNote: st.fromNote, audit: !!st.audit, approx: st.approx, to: st.to, toBy: st.toBy, why: st.why, gone: st.gone, here: here.has(st), counts: st.counts })) })) };
+        stays: g.stays.map(st => ({ slot: st.slot, from: st.from, fromBy: st.fromBy, how: st.how, fromNote: st.fromNote, audit: !!st.audit, approx: st.approx, to: st.to, toBy: st.toBy, why: st.why, gone: st.gone, here: here.has(st), counts: st.counts, notes: st.notes })) })) };
   }
   // Audit: what should be on the shelf for a lot (for sale plus waiting to be picked; all of it when it is not for sale
   // yet; nothing when Cultivera has no stock for it). A lot with fewer than slotMap.audit.countUnder has to be counted.
@@ -1876,7 +1880,7 @@ const slots = (() => {
     if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null, check: slot.check || null };
     const live = s ? s.lots.get(slot.lot.barcode) : null;
     return { code: slot.code, area: slot.area || '', lot: { barcode: slot.lot.barcode, product: (live && live.product) || slot.lot.product, line: (live && live.line) || slot.lot.line || '', at: slot.lot.at, by: slot.lot.by, how: slot.lot.how || '',
-      units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen } };
+      units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen, soldOut: slot.lot.soldOut && !(s && stock.inStock(live)) ? slot.lot.soldOut.at : '' } };
   }
 
   // Put a lot in a slot. The lot leaves whatever slot it was in. A slot that holds another lot is not overwritten unless
@@ -1934,10 +1938,12 @@ const slots = (() => {
     if (slot.lot && b.replace !== true) return { ok: false, occupied: true, slot: pubSlot(slot, s), lot: pubLot(lot) };
     const from = byLot(lot.barcode), old = slot.lot;
     if (old) record('out', by, slot, old, 'replaced by ' + lot.product);
+    const carried = from && from.lot ? from.lot.soldOut : null;
     if (from) from.lot = null;
     const state = lot.unknown ? 'not listed in Cultivera yet' : lot.notForSale ? (lot.onMenu ? 'none of this lot for sale right now' : 'product not available for sale yet') : '';
     slot.lot = { barcode: lot.barcode, product: lot.product, line: lot.line || '', at: new Date().toISOString(), by, how: audit ? 'audit' : clip(b.how, 20) || 'scan', seen: !(lot.unknown || lot.notForSale) };
     if (counted != null) slot.lot.counted = { units: counted, at: slot.lot.at, by };
+    if (carried && lot.unknown) slot.lot.soldOut = carried;
     found();
     save(); record(from ? 'move' : 'put', by, slot, slot.lot, [from ? 'from ' + from.code : '', state, counted != null ? counted + ' counted' : ''].filter(Boolean).join(', '));
     noted(from ? from.code : '');
@@ -1987,11 +1993,11 @@ const slots = (() => {
     for (const slot of load().slots) {
       let a = areas.find(x => x.name === (slot.area || '')); if (!a) areas.push(a = { name: slot.area || '', slots: [] });
       const p = pubSlot(slot, s); a.slots.push(p);
-      if (p.lot) { filled++; placed.add(p.lot.barcode); if (p.lot.inStock === false && p.lot.seen) gone++; }
+      if (p.lot) { filled++; placed.add(p.lot.barcode); if (p.lot.soldOut) gone++; }
     }
     for (const a of areas) a.slots.sort((x, y) => x.code.localeCompare(y.code, 'en', { numeric: true }));
     const unplaced = s ? [...s.lots.values()].filter(l => stock.inStock(l) && !placed.has(l.barcode)).map(pubLot).sort((x, y) => x.line.localeCompare(y.line) || x.product.localeCompare(y.product)) : [];
-    return { use: !!cfg.slotMap.use, autoClear: cfg.slotMap.autoClear !== false, stock: s ? { at: new Date(s.at).toISOString(), lots: [...s.lots.values()].filter(stock.inStock).length, products: s.products, orders: s.orders } : null, stockError: err,
+    return { use: !!cfg.slotMap.use, autoClear: false, stock: s ? { at: new Date(s.at).toISOString(), lots: [...s.lots.values()].filter(stock.inStock).length, products: s.products, orders: s.orders } : null, stockError: err,
       counts: { slots: data.slots.length, filled, empty: data.slots.length - filled, unplaced: unplaced.length, gone }, areas, unplaced, log: recent(60), workbook: !!(locations && locations.tables) };
   }
 
@@ -2017,23 +2023,35 @@ const slots = (() => {
   }
   const list = () => ({ areas: [...new Set(load().slots.map(s => s.area || ''))], slots: data.slots.map(s => ({ code: s.code, area: s.area || '', full: !!s.lot })) });
 
-  // Count 0: a slot whose lot is gone from stock (none for sale, none waiting to be picked) is emptied. The lot has to be
-  // missing from two stock lists in a row, at least 20 minutes apart. A lot Cultivera has never listed (put away before it
-  // was for sale) is left alone until it has been seen once.
+  // Sold out: a lot with none for sale and none waiting to be picked, on two stock lists at least 20 minutes apart, and
+  // no units in Cultivera's Batches list either, is MARKED sold out. It stays in its slot until a person takes it out:
+  // the count in Cultivera can be wrong, and units may still be on the shelf or on an order. Nothing is ever emptied
+  // here. The mark goes when Cultivera shows stock for the lot again. A lot Cultivera has never listed (put away before
+  // it was for sale) is left alone until it has been seen once.
   async function sweep() {
     if (!load().slots.some(s => s.lot)) return;
     let s; try { s = await stock.get(9 * 60000); } catch (e) { return; }
     if (Date.now() - s.at > 15 * 60000) return;                         // an old list (Cultivera unreachable) proves nothing
-    let changed = link(s);
-    if (cfg.slotMap.autoClear !== false) for (const slot of data.slots) {
+    let changed = link(s), all = null;
+    for (const slot of data.slots) {
       const l = slot.lot; if (!l) continue;
       const live = s.lots.get(l.barcode);
       if (live && !l.seen) { l.seen = true; l.product = live.product; l.line = live.line; changed = true; }
-      if (stock.inStock(live) || !l.seen) { if (l.goneAt) { delete l.goneAt; changed = true; } continue; }
+      if (stock.inStock(live)) {
+        if (l.goneAt) { delete l.goneAt; changed = true; }
+        if (l.soldOut) { delete l.soldOut; changed = true; record('in stock again', 'bridge', slot, l, 'Cultivera shows ' + num(live.units) + ' for sale' + (live.toPick ? ' and ' + live.toPick + ' waiting to be picked' : '')); }
+        continue;
+      }
+      if (!l.seen) { if (l.goneAt) { delete l.goneAt; changed = true; } continue; }
+      if (l.soldOut) continue;
       if (!l.goneAt) { l.goneAt = s.at; changed = true; continue; }
       if (s.at - l.goneAt < 20 * 60000) continue;
-      slot.lot = null; slot.check = { barcode: l.barcode, product: l.product, at: new Date().toISOString() }; changed = true;
-      record('out', 'bridge', slot, l, 'count is 0 in Cultivera (none for sale, none waiting to be picked)');
+      if (all === null) { try { all = (await stock.batches()).lots; } catch (e) { all = false; } }
+      if (!all) continue;                                               // Batches could not be read: decided on a later round
+      const b = all.get(l.barcode);
+      if (b && b.onHand > 0) continue;                                  // Cultivera still has units of it (not for sale): not sold out
+      l.soldOut = { at: new Date().toISOString() }; changed = true;
+      record('sold out', 'bridge', slot, l, 'Cultivera shows 0 units: none for sale, none waiting to be picked. It stays in the slot until someone takes it out');
     }
     if (changed) save();
   }
@@ -2135,7 +2153,9 @@ const slots = (() => {
   function auditView() {
     seedChecks();
     const today = localDay(Date.now()), rows = auditRows().filter(r => localDay(new Date(r.at).getTime()) === today);
-    const checks = data.slots.filter(s => s.check && !s.lot).map(s => ({ slot: s.code, area: s.area || '', product: s.check.product, barcode: s.check.barcode, at: s.check.at }))
+    const looked = l => !!l.counted && l.counted.at > l.soldOut.at;   // counted since it sold out: someone has been there
+    const checks = data.slots.filter(s => s.lot ? s.lot.soldOut && !looked(s.lot) : s.check)
+      .map(s => s.lot ? { slot: s.code, area: s.area || '', product: s.lot.product, barcode: s.lot.barcode, at: s.lot.soldOut.at, filled: true } : { slot: s.code, area: s.area || '', product: s.check.product, barcode: s.check.barcode, at: s.check.at, filled: false })
       .sort((a, b) => a.slot.localeCompare(b.slot, 'en', { numeric: true }));
     return { checks, countUnder: countUnder(),
       today: { lots: distinct(rows.filter(r => r.kind !== 'empty')), counted: distinct(rows.filter(r => r.counted != null)), noStock: distinct(rows.filter(r => r.kind === 'zero' || r.kind === 'never')), empty: rows.filter(r => r.kind === 'empty').length } };
@@ -2749,7 +2769,7 @@ server.listen(cfg.port, '::', async () => {
   // Morning CCRS manifest check: Mon-Thu at ccrs.hour:minute (default 6:00 am). "preview" mode re-submits nothing.
   log('CCRS check: ' + (cfg.ccrs.mode === 'off' ? 'off' : cfg.ccrs.mode + ' mode, Mon-Thu at ' + cfg.ccrs.hour + ':' + pad(cfg.ccrs.minute)));
   setTimeout(() => { ccrsCheck.tick(); setInterval(ccrsCheck.tick, 30000); }, 90000);
-  // Slot map: every 10 minutes, empty the slots whose lot is gone from stock (count 0).
+  // Slot map: every 10 minutes, mark the lots that sold out (they stay in their slot) and unmark the ones back in stock.
   setInterval(() => slots.sweep().catch(e => log('Slots: ' + e.message)), 10 * 60000);
   setTimeout(() => { slots.reportTick(); setInterval(slots.reportTick, 5 * 60000); }, 3 * 60000);   // weekly email: lots in a slot that are not for sale
   setTimeout(() => { slots.auditTick(); setInterval(slots.auditTick, 5 * 60000); }, 4 * 60000);     // 5 pm email: what the day's audit found
