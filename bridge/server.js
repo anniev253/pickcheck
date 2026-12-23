@@ -1826,8 +1826,11 @@ const slots = (() => {
     const here = new Set(open.values());
     for (const r of auditRows()) {
       if (r.counted == null || !r.barcode) continue;
-      const st = stays.find(x => same(x.barcode, r.barcode) && keyOf(x.slot) === keyOf(r.slot) && r.at >= x.from && (!x.to || r.at <= x.to) && !x.gone);
-      if (st) st.counts.push({ at: r.at, units: r.counted, by: r.by || '' });
+      // The audit line is written just after the change it belongs to: a few seconds either side still count as that stay.
+      const t = Date.parse(r.at), st = stays.find(x => same(x.barcode, r.barcode) && keyOf(x.slot) === keyOf(r.slot) && !x.gone && (!x.from || t >= Date.parse(x.from) - 5000) && (!x.to || t <= Date.parse(x.to) + 5000));
+      if (!st) continue;
+      st.counts.push({ at: r.at, units: r.counted, by: r.by || '', kind: r.kind || '', expected: r.expected == null ? null : r.expected });
+      if ((r.kind === 'zero' || r.kind === 'never') && st.from && Math.abs(t - Date.parse(st.from)) <= 5000) st.audit = true;
     }
     const q = clip(String((o && o.q) || '').trim(), 80), digits = q.replace(/[\s.…-]/g, ''), norm = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     const byCode = /^\d{3,}$/.test(digits), slotKey = !byCode && q && stays.some(st => keyOf(st.slot) === keyOf(q)) ? keyOf(q) : '';
@@ -1843,7 +1846,9 @@ const slots = (() => {
     for (const g of list) {
       g.stays.sort((a, b) => (a.from || a.to).localeCompare(b.from || b.to));
       const lastStay = g.stays[g.stays.length - 1];
-      g.product = lastStay.product || [...g.names].pop() || ''; g.now = nowIn.get(g.barcode) || '';
+      // The name: the latest one recorded, but a real name before the stand-in a never-listed lot is put away under.
+      const real = n => !!n && !/^Lot not listed in Cultivera/.test(n);
+      g.product = [...g.stays].reverse().map(st => st.product).find(real) || [...g.names].reverse().find(real) || lastStay.product || ''; g.now = nowIn.get(g.barcode) || '';
       for (const st of g.stays) { if (st.to > g.left) g.left = st.to; const t = st.to || st.from; if (t > g.last) g.last = t; }
     }
     if (mode === 'recent') list = list.filter(g => !g.now && g.left).sort((a, b) => b.left.localeCompare(a.left));
@@ -1855,7 +1860,7 @@ const slots = (() => {
     const max = mode === 'recent' ? 40 : 80;
     return { q, mode, slot: slotKey ? (g => g ? g.code : q)(bySlot(q)) : '', total: list.length, since: rows.length ? rows[0].at : '',
       lots: list.slice(0, max).map(g => ({ barcode: g.barcode, product: g.product, names: [...g.names].filter(n => n && n !== g.product), now: g.now,
-        stays: g.stays.map(st => ({ slot: st.slot, from: st.from, fromBy: st.fromBy, how: st.how, fromNote: st.fromNote, approx: st.approx, to: st.to, toBy: st.toBy, why: st.why, gone: st.gone, here: here.has(st), counts: st.counts })) })) };
+        stays: g.stays.map(st => ({ slot: st.slot, from: st.from, fromBy: st.fromBy, how: st.how, fromNote: st.fromNote, audit: !!st.audit, approx: st.approx, to: st.to, toBy: st.toBy, why: st.why, gone: st.gone, here: here.has(st), counts: st.counts })) })) };
   }
   // Audit: what should be on the shelf for a lot (for sale plus waiting to be picked; all of it when it is not for sale
   // yet; nothing when Cultivera has no stock for it). A lot with fewer than slotMap.audit.countUnder has to be counted.
