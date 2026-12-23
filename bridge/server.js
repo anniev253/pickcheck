@@ -1809,7 +1809,7 @@ const slots = (() => {
         for (const st of [...open.values()]) if (same(st.barcode, x.lot)) { from = st.slot; end(st, x.at, x.by, 'Moved to ' + x.slot); }
         const m = /^from ([^,]+)/.exec(x.detail || '');
         if (!from && m) { from = m[1].trim(); end(synth(from, x.lot, x.product, x.at), x.at, x.by, 'Moved to ' + x.slot); }
-        open.set(k, make(x.slot, x.lot, x.product, x.at, x.by, from ? 'move' : 'put', from ? 'Moved from ' + from : ''));
+        open.set(k, make(x.slot, x.lot, x.product, x.at, x.by, from ? 'move' : 'put', from ? 'Moved from ' + from : /^put back/.test(x.detail || '') ? 'Put back after it was emptied automatically' : ''));
       } else if (x.what === 'out') {
         const d = x.detail || '';
         const why = /^count is 0/.test(d) ? 'Sold out: count reached 0 in Cultivera. Emptied automatically (the rule until Dec 23, 2026)' : /^audit: the slot is empty/.test(d) ? 'Audit: the slot was found empty' : /^replaced by /.test(d) ? 'Replaced by ' + d.slice(12) : d === 'taken out by hand' ? 'Taken out by hand' : d || 'Taken out';
@@ -1880,7 +1880,7 @@ const slots = (() => {
     if (!slot.lot) return { code: slot.code, area: slot.area || '', lot: null, check: slot.check || null };
     const live = s ? s.lots.get(slot.lot.barcode) : null;
     return { code: slot.code, area: slot.area || '', lot: { barcode: slot.lot.barcode, product: (live && live.product) || slot.lot.product, line: (live && live.line) || slot.lot.line || '', at: slot.lot.at, by: slot.lot.by, how: slot.lot.how || '',
-      units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen, soldOut: slot.lot.soldOut && !(s && stock.inStock(live)) ? slot.lot.soldOut.at : '' } };
+      units: live ? live.units : 0, onOrders: live ? live.onOrders : 0, toPick: live ? live.toPick : 0, inStock: s ? stock.inStock(live) : null, seen: !!slot.lot.seen, toCheck: !!slot.lot.toCheck, soldOut: slot.lot.soldOut && !(s && stock.inStock(live)) ? slot.lot.soldOut.at : '' } };
   }
 
   // Put a lot in a slot. The lot leaves whatever slot it was in. A slot that holds another lot is not overwritten unless
@@ -1931,7 +1931,8 @@ const slots = (() => {
     const found = () => { let n = 0; for (const x of load().slots) if (x.check && (x === slot || x.check.barcode === lot.barcode)) { delete x.check; n++; } return n; };   // the slot is in use again, or the sold-out lot turned up
     if (slot.lot && slot.lot.barcode === lot.barcode) {
       if (counted != null) slot.lot.counted = { units: counted, at: new Date().toISOString(), by };
-      if (found() + (counted != null ? 1 : 0)) save();
+      const checked = audit && slot.lot.toCheck ? 1 : 0; if (checked) delete slot.lot.toCheck;   // the audit has been to this slot
+      if (found() + (counted != null ? 1 : 0) + checked) save();
       noted();
       return { ok: true, same: true, counted, slot: pubSlot(slot, s) };
     }
@@ -1948,6 +1949,23 @@ const slots = (() => {
     save(); record(from ? 'move' : 'put', by, slot, slot.lot, [from ? 'from ' + from.code : '', state, counted != null ? counted + ' counted' : ''].filter(Boolean).join(', '));
     noted(from ? from.code : '');
     return { ok: true, slot: pubSlot(slot, s), movedFrom: from ? from.code : '', replaced: old ? old.product : '', notForSale: !!lot.notForSale, onMenu: !!lot.onMenu, counted };
+  }
+  // Put back the lot the old rule took out of a slot (the slot is empty and still carries the "to be checked" mark).
+  // The lot keeps that status (toCheck) so the audit still goes there. Sold out stays on it unless Cultivera shows stock.
+  async function putBack(b) {
+    const slot = bySlot(b.slot), by = who(b.by);
+    if (!slot) throw httpError(404, 'There is no slot called "' + clip(b.slot, 20) + '".');
+    if (slot.lot) throw httpError(409, slot.code + ' holds ' + slot.lot.product + '.');
+    const c = slot.check;
+    if (!c || !c.barcode) throw httpError(409, slot.code + ' has no sold-out lot to put back.');
+    const at = byLot(c.barcode);
+    if (at) throw httpError(409, (c.product || 'That lot') + ' is in ' + at.code + ' now.');
+    const s = await stock.get(), live = s.lots.get(c.barcode);
+    slot.lot = { barcode: c.barcode, product: (live && live.product) || c.product || '', line: (live && live.line) || '', at: new Date().toISOString(), by, how: 'put back', seen: true, toCheck: { at: c.at } };
+    if (!stock.inStock(live)) slot.lot.soldOut = { at: c.at };
+    delete slot.check; save();
+    record('put', by, slot, slot.lot, 'put back: this slot was emptied automatically ' + shortDay(c.at) + '. Still to be checked');
+    return { ok: true, slot: pubSlot(slot, s) };
   }
   function clear(b) {
     const slot = bySlot(b.slot);
@@ -2153,9 +2171,10 @@ const slots = (() => {
   function auditView() {
     seedChecks();
     const today = localDay(Date.now()), rows = auditRows().filter(r => localDay(new Date(r.at).getTime()) === today);
-    const looked = l => !!l.counted && l.counted.at > l.soldOut.at;   // counted since it sold out: someone has been there
-    const checks = data.slots.filter(s => s.lot ? s.lot.soldOut && !looked(s.lot) : s.check)
-      .map(s => s.lot ? { slot: s.code, area: s.area || '', product: s.lot.product, barcode: s.lot.barcode, at: s.lot.soldOut.at, filled: true } : { slot: s.code, area: s.area || '', product: s.check.product, barcode: s.check.barcode, at: s.check.at, filled: false })
+    // To check: a lot put back after the old rule took it out, and a sold-out lot nobody has counted since it sold out.
+    const due = l => !!l.toCheck || (!!l.soldOut && !(l.counted && l.counted.at > l.soldOut.at));
+    const checks = data.slots.filter(s => s.lot ? due(s.lot) : s.check)
+      .map(s => s.lot ? { slot: s.code, area: s.area || '', product: s.lot.product, barcode: s.lot.barcode, at: (s.lot.soldOut || s.lot.toCheck).at, filled: true } : { slot: s.code, area: s.area || '', product: s.check.product, barcode: s.check.barcode, at: s.check.at, filled: false })
       .sort((a, b) => a.slot.localeCompare(b.slot, 'en', { numeric: true }));
     return { checks, countUnder: countUnder(),
       today: { lots: distinct(rows.filter(r => r.kind !== 'empty')), counted: distinct(rows.filter(r => r.counted != null)), noStock: distinct(rows.filter(r => r.kind === 'zero' || r.kind === 'never')), empty: rows.filter(r => r.kind === 'empty').length } };
@@ -2184,10 +2203,11 @@ const slots = (() => {
     const s = await stock.get(), under = countUnder();
     let all = new Map(); try { all = (await stock.batches()).lots; } catch (e) {}
     const byCode = (a, b) => a.slot.localeCompare(b.slot, 'en', { numeric: true });
-    const checks = data.slots.filter(x => x.check && !x.lot).map(x => ({ slot: x.code, product: x.check.product, barcode: x.check.barcode, note: 'sold out ' + shortDay(x.check.at) })).sort(byCode);
+    const checks = data.slots.filter(x => x.lot ? x.lot.toCheck : x.check).map(x => x.lot ? { slot: x.code, product: x.lot.product, barcode: x.lot.barcode, note: 'sold out ' + shortDay(x.lot.toCheck.at) + ', put back in the slot' }
+      : { slot: x.code, product: x.check.product, barcode: x.check.barcode, note: 'sold out ' + shortDay(x.check.at) }).sort(byCode);
     const zero = [], low = [];
     for (const slot of data.slots) {
-      const l = slot.lot; if (!l) continue;
+      const l = slot.lot; if (!l || l.toCheck) continue;
       const live = s.lots.get(l.barcode), b = all.get(l.barcode);
       const row = { slot: slot.code, product: (b && b.product) || (live && live.product) || l.product, barcode: l.barcode };
       if (live && stock.inStock(live)) { const n = num(live.units) + num(live.toPick); if (n < under) low.push(Object.assign(row, { note: String(n) })); }
@@ -2195,7 +2215,7 @@ const slots = (() => {
       else zero.push(Object.assign(row, { note: l.counted ? l.counted.units + ' counted by ' + l.counted.by + ' ' + shortDay(l.counted.at) : '' }));
     }
     zero.sort(byCode); low.sort(byCode);
-    const groups = [['Sold out: check these slots are empty', 'Cultivera shows 0 units, so the Inventory page emptied the slot. At the slot: tap Slot is empty, or scan and count what is still there.', checks, 'Sold out'],
+    const groups = [['Sold out: check these slots are empty', 'The lot in each of these slots sold out in Cultivera. At the slot: nothing there, tap Empty (or scan the slot and tap Slot is empty). Something there, scan the slot and the item, and count it if asked.', checks, 'Sold out'],
       ['Cultivera shows 0 units, still in a slot', 'Nothing for sale and nothing waiting to be picked. Check the slot: if units are there, scan the item and count them.', zero, 'Note'],
       ['Fewer than ' + under + ' units: count these', 'The gun asks for a count when these are scanned. "Cultivera shows" is units for sale plus units waiting to be picked.', low, 'Cultivera shows']].filter(g => g[2].length);
     const total = checks.length + zero.length + low.length;
@@ -2317,7 +2337,7 @@ const slots = (() => {
     return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
       rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
   }
-  return { put, clear, add, remove, view, scan, list, sweep, history, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick, auditList };
+  return { put, putBack, clear, add, remove, view, scan, list, sweep, history, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick, auditList };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -2681,6 +2701,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/slots/scan' && isGet) return send(res, 200, await slots.scan(url.searchParams.get('code')));
       if (req.method === 'POST' && p === '/api/slots/put') { const b = await readBody(req); if (b.gun === true) lastEventAt = Date.now(); return send(res, 200, await slots.put(b)); }
       if (req.method === 'POST' && p === '/api/slots/clear') return send(res, 200, slots.clear(await readBody(req)));
+      if (req.method === 'POST' && p === '/api/slots/put-back') return send(res, 200, await slots.putBack(await readBody(req)));
       if (req.method === 'POST' && p === '/api/slots/add') return send(res, 200, slots.add(await readBody(req)));
       if (req.method === 'POST' && p === '/api/slots/remove') return send(res, 200, slots.remove(await readBody(req)));
       if (req.method === 'POST' && p === '/api/slots/import') return send(res, 200, await slots.importWorkbook(await readBody(req)));

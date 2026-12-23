@@ -184,8 +184,12 @@ on pick lists, so it can be filled in and checked first.
   is not shown beforehand. A lot Cultivera has no stock for needs its whole barcode (scan the label) and is put in the
   slot under the name Cultivera had for it (`POST /v1/product/get-depleted-product-batches/`, read-only). After the
   count: **Save in** that slot, or **Move to another slot** and scan the slot it goes to.
-- **Sold-out slots.** A slot whose lot is marked sold out (and has not been counted since), and a slot the old rule
-  emptied, is to be checked. The Audit screen lists those slots;
+- **Put back.** A slot the old rule emptied (pill "sold out: to be checked") has a **Put back** button on
+  `/inventory` (`POST /api/slots/put-back {slot}`): its lot goes back in and keeps the status "sold out: to be
+  checked" until an audit has been there (scanned it in that slot, counted it, or found the slot empty) or a person
+  moves it or takes it out.
+- **Sold-out slots.** A slot whose lot is marked sold out (and has not been counted since), a lot that was put back,
+  and a slot the old rule emptied, is to be checked. The Audit screen lists those slots;
   the user taps **Empty** on the list, or scans the slot and taps **Slot is empty**, or scans what is still in it
   (counted as above). **Slot is empty** on a slot the page says holds a lot takes that lot out; when Cultivera still
   shows units of it, it goes in the audit email as counted 0. The mark goes when the
