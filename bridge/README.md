@@ -198,6 +198,12 @@ on pick lists, so it can be filled in and checked first.
 - **Switching over.** "Switch pick lists to this page" on `/inventory` (config `slotMap.use`). From then on the gun shows
   each lot's slot from the map, and a lot with no slot shows only its product line. It can be switched back.
 - Every change is kept in `data/slot-log.jsonl` and listed at the bottom of `/inventory`.
+- **Location history.** `/inventory`, **Location history** (`GET /api/slots/history?q=`): type a product name, barcode
+  digits or a slot name. For each lot: every slot it has been in, when it was put there and by whom, and when and why it
+  left (moved, taken out by hand, replaced, found empty in an audit, or sold out: count reached 0 in Cultivera), with
+  any audit counts. It is read from the change log, so a lot that sold out and is off the page is still found. With
+  nothing typed it lists the lots that left a slot most recently and are in no slot now. A lot the workbook placed has
+  no line of its own in the log: its stay starts at the workbook reading.
 
 ## If the warehouse PC goes down
 

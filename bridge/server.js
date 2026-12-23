@@ -1778,6 +1778,85 @@ const slots = (() => {
   function recent(n) {
     try { return fs.readFileSync(LOG, 'utf8').trim().split('\n').slice(-n).reverse().map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { return []; }
   }
+  // Location history: where a lot has been, read from the change log. One "stay" per lot per slot: when it was put there
+  // (scan, move, workbook) and when and why it left (moved, taken out, replaced, sold out). Found by product name, by
+  // barcode digits or by slot name; with nothing typed, the lots that left a slot most recently and are in no slot now.
+  // A lot the workbook placed has no line of its own in the log: its stay starts at the workbook reading before it left.
+  function history(o) {
+    const rows = []; try { for (const line of fs.readFileSync(LOG, 'utf8').split('\n')) { if (!line.trim()) continue; try { rows.push(JSON.parse(line)); } catch (e) {} } } catch (e) {}
+    const stays = [], open = new Map(), lastEnd = new Map(), books = [];
+    const same = (a, b) => !!a && !!b && (a === b || a.endsWith(b) || b.endsWith(a));
+    const make = (slotCode, bc, product, from, by, how, note) => { const st = { slot: slotCode, barcode: bc, product: product || '', names: new Set(product ? [product] : []), from: from || '', fromBy: by || '', how, fromNote: note || '', approx: false, to: '', toBy: '', why: '', gone: false, counts: [] }; stays.push(st); return st; };
+    const named = (st, product) => { if (product) { st.names.add(product); st.product = product; } };
+    const end = (st, at, by, why) => { const k = keyOf(st.slot); st.to = at; st.toBy = by || ''; st.why = why; if (open.get(k) === st) open.delete(k); if (!(lastEnd.get(k) > at)) lastEnd.set(k, at); };
+    // A stay the log has no start for (the workbook placed the lot, or the line is missing): it starts at the workbook
+    // reading that came after the slot was last emptied and before the lot left. More than one such reading: the first.
+    const synth = (slotCode, bc, product, before) => {
+      const k = keyOf(slotCode), after = lastEnd.get(k) || '', c = books.filter(b => b.at < before && b.at > after);
+      const st = make(slotCode, bc, product, c.length ? c[0].at : '', c.length ? c[0].by : '', c.length ? 'workbook' : '', '');
+      st.approx = c.length > 1; return st;
+    };
+    for (const x of rows) {
+      if (x.what === 'workbook read') { if (/(^|\D)[1-9]\d* lots placed/.test(x.detail || '')) books.push(x); continue; }
+      const k = keyOf(x.slot); if (!k || !x.lot) continue;
+      let cur = open.get(k);
+      if (x.what === 'put' || x.what === 'move') {
+        if (cur && same(cur.barcode, x.lot)) { named(cur, x.product); continue; }
+        if (cur) end(cur, x.at, x.by, 'Replaced by ' + (x.product || 'another lot'));
+        let from = '';
+        for (const st of [...open.values()]) if (same(st.barcode, x.lot)) { from = st.slot; end(st, x.at, x.by, 'Moved to ' + x.slot); }
+        const m = /^from ([^,]+)/.exec(x.detail || '');
+        if (!from && m) { from = m[1].trim(); end(synth(from, x.lot, x.product, x.at), x.at, x.by, 'Moved to ' + x.slot); }
+        open.set(k, make(x.slot, x.lot, x.product, x.at, x.by, from ? 'move' : 'put', from ? 'Moved from ' + from : ''));
+      } else if (x.what === 'out') {
+        const d = x.detail || '';
+        const why = /^count is 0/.test(d) ? 'Sold out: count reached 0 in Cultivera' : /^audit: the slot is empty/.test(d) ? 'Audit: the slot was found empty' : /^replaced by /.test(d) ? 'Replaced by ' + d.slice(12) : d === 'taken out by hand' ? 'Taken out by hand' : d || 'Taken out';
+        if (cur && !same(cur.barcode, x.lot)) { cur.gone = true; open.delete(k); cur = null; }
+        const st = cur || synth(x.slot, x.lot, x.product, x.at);
+        named(st, x.product); if (x.lot.length > st.barcode.length) st.barcode = x.lot;
+        end(st, x.at, x.by, why);
+      } else if (x.what === 'linked') {
+        if (!cur) open.set(k, cur = make(x.slot, x.lot, x.product, '', '', '', ''));
+        cur.barcode = x.lot; named(cur, x.product);
+      }
+    }
+    // What the map holds now settles which stays are still open.
+    for (const [k, st] of [...open]) { const slot = bySlot(st.slot); if (!slot || !slot.lot || !same(slot.lot.barcode, st.barcode)) { st.gone = true; open.delete(k); } else { st.barcode = slot.lot.barcode; named(st, slot.lot.product); } }
+    for (const slot of load().slots) { const l = slot.lot; if (l && !open.get(keyOf(slot.code))) open.set(keyOf(slot.code), make(slot.code, l.barcode, l.product, l.at, l.by, /^workbook/.test(l.how || '') ? 'workbook' : 'put', '')); }
+    const here = new Set(open.values());
+    for (const r of auditRows()) {
+      if (r.counted == null || !r.barcode) continue;
+      const st = stays.find(x => same(x.barcode, r.barcode) && keyOf(x.slot) === keyOf(r.slot) && r.at >= x.from && (!x.to || r.at <= x.to) && !x.gone);
+      if (st) st.counts.push({ at: r.at, units: r.counted, by: r.by || '' });
+    }
+    const q = clip(String((o && o.q) || '').trim(), 80), digits = q.replace(/[\s.…-]/g, ''), norm = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const byCode = /^\d{3,}$/.test(digits), slotKey = !byCode && q && stays.some(st => keyOf(st.slot) === keyOf(q)) ? keyOf(q) : '';
+    const mode = !q ? 'recent' : byCode ? 'barcode' : slotKey ? 'slot' : 'name';
+    const lots = new Map();
+    for (const st of slotKey ? stays.filter(x => keyOf(x.slot) === slotKey) : stays) {
+      let g = lots.get(st.barcode); if (!g) lots.set(st.barcode, g = { barcode: st.barcode, product: '', names: new Set(), now: '', left: '', last: '', stays: [] });
+      g.stays.push(st); for (const n of st.names) g.names.add(n);
+    }
+    // The slot a lot is in now is looked up across every stay, also when only one slot's stays are listed.
+    const nowIn = new Map(); for (const st of here) nowIn.set(st.barcode, st.slot);
+    let list = [...lots.values()];
+    for (const g of list) {
+      g.stays.sort((a, b) => (a.from || a.to).localeCompare(b.from || b.to));
+      const lastStay = g.stays[g.stays.length - 1];
+      g.product = lastStay.product || [...g.names].pop() || ''; g.now = nowIn.get(g.barcode) || '';
+      for (const st of g.stays) { if (st.to > g.left) g.left = st.to; const t = st.to || st.from; if (t > g.last) g.last = t; }
+    }
+    if (mode === 'recent') list = list.filter(g => !g.now && g.left).sort((a, b) => b.left.localeCompare(a.left));
+    else {
+      if (mode === 'barcode') list = list.filter(g => g.barcode.includes(digits));
+      if (mode === 'name') { const words = norm(q).split(' ').filter(Boolean); list = list.filter(g => { const hay = ' ' + norm([...g.names].join(' ')) + ' '; return words.every(w => hay.includes(w)); }); }
+      list.sort((a, b) => b.last.localeCompare(a.last));
+    }
+    const max = mode === 'recent' ? 40 : 80;
+    return { q, mode, slot: slotKey ? (g => g ? g.code : q)(bySlot(q)) : '', total: list.length, since: rows.length ? rows[0].at : '',
+      lots: list.slice(0, max).map(g => ({ barcode: g.barcode, product: g.product, names: [...g.names].filter(n => n && n !== g.product), now: g.now,
+        stays: g.stays.map(st => ({ slot: st.slot, from: st.from, fromBy: st.fromBy, how: st.how, fromNote: st.fromNote, approx: st.approx, to: st.to, toBy: st.toBy, why: st.why, gone: st.gone, here: here.has(st), counts: st.counts })) })) };
+  }
   // Audit: what should be on the shelf for a lot (for sale plus waiting to be picked; all of it when it is not for sale
   // yet; nothing when Cultivera has no stock for it). A lot with fewer than slotMap.audit.countUnder has to be counted.
   const countUnder = () => Number((cfg.slotMap.audit || {}).countUnder) || 10;
@@ -2213,7 +2292,7 @@ const slots = (() => {
     return { applied: apply, created, placed, counts: { rows: rows.length, place: count('place'), name: count('name'), check: count('check'), kept: count('kept'), empty: count('empty') },
       rows: rows.map(r => ({ area: r.area, slot: r.slot, item: r.item, type: r.type, barcode: r.barcode, action: r.action, note: r.note, done: !!r.done, product: r.lot ? r.lot.product : '', lot: r.lot ? r.lot.barcode : '' })) };
   }
-  return { put, clear, add, remove, view, scan, list, sweep, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick, auditList };
+  return { put, clear, add, remove, view, scan, list, sweep, history, applyTo, importWorkbook, notForSale, report, reportTick, reportStatus, auditView, auditEmpty, auditReport, auditTick, auditList };
 })();
 
 // ---------------------------------------------------------------- self-update from GitHub
@@ -2567,6 +2646,7 @@ const server = http.createServer(async (req, res) => {
       // Slot map: /slots (office) and the gun's Put away screen.
       if (p === '/api/slots' && isGet) return send(res, 200, await slots.view({ refresh: url.searchParams.get('refresh') === '1' }));
       if (p === '/api/slots/list' && isGet) return send(res, 200, slots.list());
+      if (p === '/api/slots/history' && isGet) return send(res, 200, slots.history({ q: url.searchParams.get('q') || '' }));
       if (p === '/api/audit' && isGet) return send(res, 200, slots.auditView());
       if (req.method === 'POST' && p === '/api/audit/empty') { lastEventAt = Date.now(); return send(res, 200, slots.auditEmpty(await readBody(req))); }
       if (req.method === 'POST' && p === '/api/audit/list') { const b = await readBody(req); return send(res, 200, await slots.auditList({ send: b.send === true })); }

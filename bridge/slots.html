@@ -95,6 +95,12 @@
   <div class="row" style="margin-bottom:4px"><input type="text" id="slFilter" placeholder="Filter by slot, product or barcode" style="flex:1;max-width:360px"><label class="muted"><input type="checkbox" id="slEmptyOnly"> empty slots only</label></div>
   <div id="areas"></div>
 
+  <h2>Location history</h2>
+  <div class="muted" style="margin-bottom:8px">Where a lot has been: the slot, when it was put there, and when and why it left. This also finds a lot that sold out and is no longer on the page.</div>
+  <div class="row" style="margin-bottom:8px"><input type="text" id="hiQ" placeholder="Product name, barcode digits, or a slot (e.g. HC 04)" style="flex:1;max-width:420px"></div>
+  <div class="muted" id="hiNote" style="margin-bottom:8px"></div>
+  <div class="tablewrap" style="max-height:560px;overflow:auto"><table id="hiTable"></table></div>
+
   <h2>Add slots</h2>
   <div class="notice" style="margin-top:0">
     <div class="row">
@@ -225,7 +231,7 @@
     let dl = $('emptyList'); if (!dl) { dl = document.createElement('datalist'); dl.id = 'emptyList'; document.body.appendChild(dl); }
     dl.innerHTML = empties.map(x => '<option value="' + esc(x) + '">').join('');
     $('readAt').textContent = v.stock ? 'Synced with Cultivera ' + when(v.stock.at) : '';
-    renderUnplaced(); renderAreas(); renderLog();
+    renderUnplaced(); renderAreas(); renderLog(); loadHistory();
     $('wbBox').style.display = v.workbook ? 'block' : 'none';
   }
 
@@ -257,6 +263,30 @@
         }).join('') : '<tr><td colspan="7" class="empty">Nothing matches.</td></tr>') + '</table></div></details>';
     }).join('');
   }
+
+  /* ---------- location history: where a lot has been, also after it sold out ---------- */
+  const whenY = iso => { if (!iso) return ''; const d = new Date(iso); return d.getFullYear() === new Date().getFullYear() ? when(iso) : d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+  const whoOf = by => by === 'bridge' ? 'automatic' : by;
+  const bcFull = bc => '<span class="bc">' + esc(bc.slice(0, -6)) + '<b>' + esc(bc.slice(-6)) + '</b></span>';
+  let hiSeq = 0;
+  async function loadHistory() {
+    const q = $('hiQ').value.trim(), seq = ++hiSeq;
+    try {
+      const r = await call('/api/slots/history?q=' + encodeURIComponent(q)); if (seq !== hiSeq) return;
+      const since = r.since ? ' The record starts ' + whenY(r.since) + '.' : '';
+      $('hiNote').textContent = (r.mode === 'recent' ? (r.lots.length ? 'Showing the lots that left a slot most recently and are in no slot now.' : '') + since
+        : (r.total ? r.total + (r.total === 1 ? ' lot' : ' lots') + (r.mode === 'slot' ? ' have been in ' + r.slot : ' found') + (r.total > r.lots.length ? ', the latest ' + r.lots.length + ' shown' : '') + '.' : '') + since).trim();
+      if (!r.lots.length) { $('hiTable').innerHTML = '<tr><td class="empty">' + (r.mode === 'recent' ? 'No lot has left a slot yet.' : 'Nothing in the record matches "' + esc(r.q) + '".' + (r.mode === 'barcode' ? ' Try fewer digits, or the product name.' : '')) + '</td></tr>'; return; }
+      $('hiTable').innerHTML = '<tr><th>Product</th><th>Barcode</th><th>Slot</th><th>Put there</th><th>Left the slot</th><th>Why</th></tr>' + r.lots.map(g => g.stays.map((st, i) => {
+        const put = st.from ? (st.approx ? 'on or after ' : '') + esc(whenY(st.from)) + (st.fromBy ? ' · ' + esc(whoOf(st.fromBy)) : '') + (st.how === 'workbook' ? '<div class="muted">read from the workbook</div>' : st.fromNote ? '<div class="muted">' + esc(st.fromNote) + '</div>' : '') : '<span class="muted">not recorded</span>';
+        const left = st.to ? esc(whenY(st.to)) + (st.toBy ? ' · ' + esc(whoOf(st.toBy)) : '') : st.here ? '<span class="pill ok">still there</span>' : '<span class="muted">not recorded</span>';
+        const counts = st.counts.map(c => '<div class="muted">Counted ' + c.units + ' · ' + esc(whenY(c.at)) + (c.by ? ' · ' + esc(c.by) : '') + '</div>').join('');
+        return '<tr' + (i === 0 ? ' style="border-top:2px solid var(--line)"' : '') + '><td class="wrapcell">' + (i === 0 ? '<b>' + esc(g.product || 'No name recorded') + '</b>' + (g.names.length ? '<div class="muted">also recorded as ' + esc(g.names.join('; ')) + '</div>' : '') +
+          '<div>' + (g.now ? '<span class="pill ok">now in ' + esc(g.now) + '</span>' : '<span class="pill">in no slot now</span>') + '</div>' : '') + '</td><td>' + (i === 0 ? bcFull(g.barcode) : '') + '</td><td class="slot">' + esc(st.slot) + '</td><td>' + put + '</td><td>' + left + '</td><td style="white-space:normal;min-width:150px">' + esc(st.why) + counts + '</td></tr>';
+      }).join('')).join('');
+    } catch (e) { if (seq === hiSeq) $('hiTable').innerHTML = '<tr><td class="empty">' + esc(e.message) + '</td></tr>'; }
+  }
+  $('hiQ').oninput = () => { clearTimeout(loadHistory.t); loadHistory.t = setTimeout(loadHistory, 250); };
 
   function renderLog() {
     $('logTable').innerHTML = !view.log.length ? '<tr><td class="empty">No changes yet.</td></tr>'
